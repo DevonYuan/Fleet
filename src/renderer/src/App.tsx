@@ -1,10 +1,13 @@
 import { useState } from 'react'
+import { DevicesView } from './components/DevicesView'
+import { ErrorBoundary } from './components/ErrorBoundary'
 import { JetHome } from './components/JetHome'
 
-type Section = 'home' | 'containers' | 'databases' | 'storage' | 'projects' | 'settings'
+type Section = 'home' | 'devices' | 'containers' | 'databases' | 'storage' | 'projects' | 'settings'
 
 const navItems: { id: Section; label: string }[] = [
   { id: 'home', label: 'Overview' },
+  { id: 'devices', label: 'Devices' },
   { id: 'containers', label: 'Containers' },
   { id: 'databases', label: 'Databases' },
   { id: 'storage', label: 'Storage' },
@@ -17,6 +20,12 @@ const sectionCopy: Record<Section, { title: string; description: string; icon: s
     description:
       'Fleet turns the computers you already own into your own personal cloud. Pair a device, then provision containers, databases and storage on it.',
     icon: '◎'
+  },
+  devices: {
+    title: 'Devices',
+    description:
+      'Connect your other computers over SSH. Containers, databases and buckets run on the devices in your fleet.',
+    icon: '⬡'
   },
   containers: {
     title: 'Containers',
@@ -87,19 +96,25 @@ export default function App(): React.JSX.Element {
         </div>
       </aside>
 
+      <div className="drag-bar" aria-hidden="true" />
+
       <main className="content">
-        {section === 'home' ? (
-          <JetHome />
-        ) : (
-          <section className="panel" key={section}>
-            <div className="panel-icon" aria-hidden="true">
-              {current.icon}
-            </div>
-            <h1>{current.title}</h1>
-            <p>{current.description}</p>
-            <div className="placeholder">Coming soon in a future milestone.</div>
-          </section>
-        )}
+        <ErrorBoundary key={section}>
+          {section === 'home' ? (
+            <JetHome />
+          ) : section === 'devices' ? (
+            <DevicesView />
+          ) : (
+            <section className="panel" key={section}>
+              <div className="panel-icon" aria-hidden="true">
+                {current.icon}
+              </div>
+              <h1>{current.title}</h1>
+              <p>{current.description}</p>
+              <div className="placeholder">Coming soon in a future milestone.</div>
+            </section>
+          )}
+        </ErrorBoundary>
       </main>
     </div>
   )

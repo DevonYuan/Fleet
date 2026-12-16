@@ -1,6 +1,8 @@
 import { app, BrowserWindow, ipcMain, shell } from 'electron'
 import { join } from 'node:path'
-import type { AppInfo } from '../shared/types'
+import type { AppInfo, LocalDeviceInfo, SshConnectionOptions, SshExecResult, SshStatus, SshTestResult } from '../shared/types'
+import { getLocalDeviceInfo } from './local-device'
+import { execOverSsh, getSshStatus, testSshConnection } from './ssh'
 
 function createWindow(): void {
   const mainWindow = new BrowserWindow({
@@ -52,6 +54,18 @@ function registerIpcHandlers(): void {
       arch: process.arch
     }
   })
+
+  ipcMain.handle('system:get-local-device', (): LocalDeviceInfo => getLocalDeviceInfo())
+  ipcMain.handle('ssh:get-status', (): SshStatus => getSshStatus())
+  ipcMain.handle(
+    'ssh:test-connection',
+    (_event, options: SshConnectionOptions): Promise<SshTestResult> => testSshConnection(options)
+  )
+  ipcMain.handle(
+    'ssh:exec',
+    (_event, options: SshConnectionOptions, command: string): Promise<SshExecResult> =>
+      execOverSsh(options, command)
+  )
 }
 
 app.whenReady().then(() => {

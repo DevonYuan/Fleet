@@ -49,8 +49,20 @@ button {
 }
 
 .shell {
+  position: relative;
   display: flex;
   height: 100%;
+}
+
+.drag-bar {
+  position: absolute;
+  top: 0;
+  left: 220px;
+  right: 0;
+  height: 44px;
+  border-bottom: 1px solid var(--line);
+  -webkit-app-region: drag;
+  z-index: 20;
 }
 
 .sidebar {

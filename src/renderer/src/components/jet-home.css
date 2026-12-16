@@ -102,7 +102,8 @@
 .jet-home .card {
   position: absolute;
   left: 50%;
-  bottom: 86px;
+  /* Adjust this value to raise or lower the provision card. */
+  bottom: 175px;
   width: min(720px, calc(100% - 48px));
   visibility: hidden;
   opacity: 0;
@@ -253,7 +254,7 @@
 
 @media (max-width: 900px) {
   .jet-home .card {
-    bottom: 82px;
+    bottom: 104px;
     width: calc(100% - 24px);
   }
 
