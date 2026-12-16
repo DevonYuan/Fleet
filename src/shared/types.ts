@@ -26,6 +26,18 @@ export interface SshStatus {
   detail?: string
 }
 
+export interface SshServerStatus {
+  enabled: boolean
+  platform: string
+  supported: boolean
+}
+
+export interface SshServerToggleResult {
+  ok: boolean
+  enabled: boolean
+  error?: string
+}
+
 export interface SshConnectionOptions {
   host: string
   port?: number

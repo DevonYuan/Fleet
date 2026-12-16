@@ -1,8 +1,9 @@
 import { app, BrowserWindow, ipcMain, shell } from 'electron'
 import { join } from 'node:path'
-import type { AppInfo, LocalDeviceInfo, SshConnectionOptions, SshExecResult, SshStatus, SshTestResult } from '../shared/types'
+import type { AppInfo, LocalDeviceInfo, SshConnectionOptions, SshExecResult, SshServerStatus, SshServerToggleResult, SshStatus, SshTestResult } from '../shared/types'
 import { getLocalDeviceInfo } from './local-device'
 import { execOverSsh, getSshStatus, testSshConnection } from './ssh'
+import { getSshServerStatus, setSshServerEnabled, watchSshServerStatus } from './ssh-server'
 
 function createWindow(): void {
   const mainWindow = new BrowserWindow({
@@ -57,6 +58,11 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('system:get-local-device', (): LocalDeviceInfo => getLocalDeviceInfo())
   ipcMain.handle('ssh:get-status', (): SshStatus => getSshStatus())
+  ipcMain.handle('ssh:server-status', (): Promise<SshServerStatus> => getSshServerStatus())
+  ipcMain.handle(
+    'ssh:server-set-enabled',
+    (_event, enabled: boolean): Promise<SshServerToggleResult> => setSshServerEnabled(enabled)
+  )
   ipcMain.handle(
     'ssh:test-connection',
     (_event, options: SshConnectionOptions): Promise<SshTestResult> => testSshConnection(options)
@@ -68,15 +74,30 @@ function registerIpcHandlers(): void {
   )
 }
 
+let stopSshWatch: (() => void) | null = null
+
 app.whenReady().then(() => {
   registerIpcHandlers()
   createWindow()
+
+  stopSshWatch = watchSshServerStatus((status) => {
+    for (const window of BrowserWindow.getAllWindows()) {
+      if (!window.isDestroyed()) {
+        window.webContents.send('ssh:server-status-changed', status)
+      }
+    }
+  })
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
       createWindow()
     }
   })
+})
+
+app.on('before-quit', () => {
+  stopSshWatch?.()
+  stopSshWatch = null
 })
 
 app.on('window-all-closed', () => {
