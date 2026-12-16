@@ -142,6 +142,34 @@ Only the primary computer needs Fleet installed. The other computers just need S
 
 ---
 
+## Development
+
+Requires Node.js and npm.
+
+```bash
+npm install
+npm run dev
+```
+
+| Script | Purpose |
+| --- | --- |
+| `npm run dev` | Start the Electron app with hot reload |
+| `npm run build` | Build the main, preload and renderer bundles into `out/` |
+| `npm run preview` | Run the production build locally |
+| `npm run typecheck` | Type-check the Node and web code |
+
+### Project Structure
+
+```
+src/
+  main/       Electron main process (window lifecycle, IPC handlers)
+  preload/    Secure bridge exposed to the renderer via contextBridge
+  renderer/   React + TypeScript UI
+  shared/     Types shared between processes
+```
+
+---
+
 ## Further Reading
 
 - [`docs/Fleet Design Doc.md`](docs/Fleet%20Design%20Doc.md) — full design document and roadmap
