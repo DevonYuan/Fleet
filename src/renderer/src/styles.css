@@ -1,4 +1,6 @@
 :root {
+  --drag-bar-height: 44px;
+  --sidebar-width: 220px;
   --bg: #ffffff;
   --fg: #0a0a0a;
   --muted: #737373;
@@ -57,9 +59,9 @@ button {
 .drag-bar {
   position: absolute;
   top: 0;
-  left: 220px;
+  left: var(--sidebar-width);
   right: 0;
-  height: 44px;
+  height: var(--drag-bar-height);
   border-bottom: 1px solid var(--line);
   -webkit-app-region: drag;
   z-index: 20;
@@ -68,7 +70,7 @@ button {
 .sidebar {
   display: flex;
   flex-direction: column;
-  width: 220px;
+  width: var(--sidebar-width);
   flex-shrink: 0;
   padding: 56px 12px 14px;
   border-right: 1px solid var(--line);
