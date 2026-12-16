@@ -306,6 +306,7 @@ export function JetScene({
     darkQuery.addEventListener('change', applyTheme)
 
     let rafId = 0
+    let lift = 0
     function frame(now: number): void {
       rafId = requestAnimationFrame(frame)
 
@@ -322,8 +323,9 @@ export function JetScene({
       cam.updateMatrixWorld()
 
       idle += ((focusK ? 0.2 : 1) - idle) * 0.05
+      lift += ((focusK ? 1.4 : 0) - lift) * 0.07
       const a = reduce ? 0 : idle
-      jet.position.y = Math.sin(now * 0.0012) * 0.14 * a
+      jet.position.y = lift + Math.sin(now * 0.0012) * 0.14 * a
       jet.rotation.z = Math.sin(now * 0.0009) * 0.045 * a
       jet.rotation.y = Math.sin(now * 0.0005) * 0.1 * a
 

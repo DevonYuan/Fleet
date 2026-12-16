@@ -1,15 +1,14 @@
 import { useState } from 'react'
-import { FleetPanel } from './components/FleetPanel'
 import { JetHome } from './components/JetHome'
 
 type Section = 'home' | 'containers' | 'databases' | 'storage' | 'projects' | 'settings'
 
-const navItems: { id: Section; label: string; icon: string }[] = [
-  { id: 'home', label: 'Overview', icon: '◎' },
-  { id: 'containers', label: 'Containers', icon: '▣' },
-  { id: 'databases', label: 'Databases', icon: '◈' },
-  { id: 'storage', label: 'Storage', icon: '▤' },
-  { id: 'projects', label: 'Projects', icon: '◫' }
+const navItems: { id: Section; label: string }[] = [
+  { id: 'home', label: 'Overview' },
+  { id: 'containers', label: 'Containers' },
+  { id: 'databases', label: 'Databases' },
+  { id: 'storage', label: 'Storage' },
+  { id: 'projects', label: 'Projects' }
 ]
 
 const sectionCopy: Record<Section, { title: string; description: string; icon: string }> = {
@@ -59,19 +58,6 @@ export default function App(): React.JSX.Element {
     <div className="shell">
       <aside className="sidebar">
         <div className="brand">
-          <svg
-            className="brand-mark"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.6"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            aria-hidden="true"
-          >
-            <path d="M2 12l19-7-5 14-4-5-5-1z" />
-            <path d="M12 14l4-4" />
-          </svg>
           <span>Fleet</span>
         </div>
 
@@ -84,15 +70,10 @@ export default function App(): React.JSX.Element {
               aria-current={section === item.id ? 'page' : undefined}
               onClick={() => setSection(item.id)}
             >
-              <span className="nav-icon" aria-hidden="true">
-                {item.icon}
-              </span>
               {item.label}
             </button>
           ))}
         </nav>
-
-        <FleetPanel />
 
         <div className="sidebar-footer">
           <button
@@ -101,9 +82,6 @@ export default function App(): React.JSX.Element {
             aria-current={section === 'settings' ? 'page' : undefined}
             onClick={() => setSection('settings')}
           >
-            <span className="nav-icon" aria-hidden="true">
-              {sectionCopy.settings.icon}
-            </span>
             Settings
           </button>
         </div>
