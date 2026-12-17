@@ -549,9 +549,6 @@ export function AddDeviceDialog({
 
         {step === 'success' && successDevice && (
           <div className="pair-body">
-            <div className="pair-success-mark" aria-hidden="true">
-              ✓
-            </div>
             <h3 className="pair-success-title">Paired with {successDevice.name}</h3>
             <p className="pair-copy">
               {successDevice.hostname} · {successDevice.address}:{successDevice.port}

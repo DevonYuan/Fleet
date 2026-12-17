@@ -99,7 +99,6 @@
 .paired-card {
   padding: 12px 14px;
   border: 1px solid var(--line);
-  border-left: 2px solid var(--accent-strong);
   border-radius: 6px;
   background: color-mix(in srgb, var(--bg) 88%, transparent);
   backdrop-filter: blur(8px);
@@ -832,18 +831,6 @@
   color: var(--fg);
   overflow-wrap: anywhere;
   user-select: all;
-}
-
-.pair-success-mark {
-  display: grid;
-  place-items: center;
-  width: 38px;
-  height: 38px;
-  border-radius: 50%;
-  background: var(--accent);
-  color: var(--on-accent);
-  font-size: 18px;
-  font-weight: 700;
 }
 
 .pair-success-title {
