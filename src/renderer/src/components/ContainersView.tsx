@@ -12,6 +12,7 @@ import type {
   DockerEnvironment,
   LocalDockerImage,
   LocalTunnelInfo,
+  OverlayNetworkInfo,
   PairedDevice
 } from '@shared/types'
 import './containers.css'
@@ -305,6 +306,10 @@ export function ContainersView(): React.JSX.Element {
   const [transferError, setTransferError] = useState('')
   const [volumesText, setVolumesText] = useState('')
   const [restartPolicy, setRestartPolicy] = useState<ContainerRestartPolicy>('unless-stopped')
+  const [overlayNetworks, setOverlayNetworks] = useState<OverlayNetworkInfo[]>([])
+  const [overlayNetworksError, setOverlayNetworksError] = useState('')
+  const [networkName, setNetworkName] = useState('')
+  const [networkAlias, setNetworkAlias] = useState('')
   const [creating, setCreating] = useState(false)
   const [formError, setFormError] = useState('')
   const [formSuccess, setFormSuccess] = useState('')
@@ -482,6 +487,43 @@ export function ContainersView(): React.JSX.Element {
   }, [dockerReady, selectedDeviceId])
 
   useEffect(() => {
+    if (!api?.listOverlayNetworks || !selectedDeviceId || !dockerReady) {
+      setOverlayNetworks([])
+      setOverlayNetworksError('')
+      return
+    }
+    let cancelled = false
+    async function load(): Promise<void> {
+      try {
+        const result = await api!.listOverlayNetworks!(selectedDeviceId)
+        if (cancelled) return
+        if (result.ok) {
+          setOverlayNetworks(result.networks)
+          setOverlayNetworksError('')
+          setNetworkName((previous) =>
+            previous && result.networks.some((network) => network.name === previous)
+              ? previous
+              : ''
+          )
+        } else {
+          setOverlayNetworks([])
+          setOverlayNetworksError(result.error ?? '')
+        }
+      } catch {
+        if (!cancelled) {
+          setOverlayNetworks([])
+          setOverlayNetworksError('')
+        }
+      }
+    }
+    void load()
+    return () => {
+      cancelled = true
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [api, dockerReady, selectedDeviceId])
+
+  useEffect(() => {
     if (!api?.getContainerStats || !dockerReady || !selectedDeviceId) return
     let cancelled = false
     const runningIds = containers
@@ -540,6 +582,10 @@ export function ContainersView(): React.JSX.Element {
     setTunnelError('')
     setFormError('')
     setFormSuccess('')
+    setOverlayNetworks([])
+    setOverlayNetworksError('')
+    setNetworkName('')
+    setNetworkAlias('')
   }
 
   async function refreshDocker(): Promise<void> {
@@ -696,6 +742,11 @@ export function ContainersView(): React.JSX.Element {
     }
     if (cpusValue !== undefined) config.cpus = cpusValue
     if (memoryValue !== undefined) config.memoryMb = memoryValue
+    if (networkName) {
+      config.network = { name: networkName }
+      const alias = networkAlias.trim()
+      if (alias) config.network.alias = alias
+    }
 
     setCreating(true)
     setFormError('')
@@ -713,6 +764,7 @@ export function ContainersView(): React.JSX.Element {
       setEnvText('')
       setPortsText('')
       setVolumesText('')
+      setNetworkAlias('')
 
       const firstPort =
         result.portMapping ??
@@ -1168,6 +1220,52 @@ export function ContainersView(): React.JSX.Element {
                   </select>
                 </label>
 
+                {overlayNetworks.length > 0 ? (
+                  <div className="containers-row">
+                    <label className="containers-field">
+                      <span>Cross-device network</span>
+                      <select
+                        value={networkName}
+                        onChange={(event) => setNetworkName(event.target.value)}
+                        disabled={creating}
+                      >
+                        <option value="">None (device-local bridge)</option>
+                        {overlayNetworks.map((network) => (
+                          <option key={network.id} value={network.name}>
+                            {network.name}
+                            {network.encrypted ? ' · encrypted' : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="containers-field">
+                      <span>Network alias (optional)</span>
+                      <input
+                        type="text"
+                        value={networkAlias}
+                        onChange={(event) => setNetworkAlias(event.target.value)}
+                        placeholder="redis"
+                        spellCheck={false}
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        disabled={creating || !networkName}
+                      />
+                    </label>
+                  </div>
+                ) : (
+                  <p className="containers-network-note">
+                    No Swarm overlay networks available on this device.{' '}
+                    {overlayNetworksError ||
+                      'Create one in Networks to connect containers across devices.'}
+                  </p>
+                )}
+                {networkName && (
+                  <p className="containers-network-note">
+                    Other devices on <b>{networkName}</b> can reach this container by the alias{' '}
+                    <code>{networkAlias.trim() || name.trim() || 'container-name'}</code>.
+                  </p>
+                )}
+
                 <label className="containers-field">
                   <span>Environment variables</span>
                   <textarea
@@ -1319,6 +1417,14 @@ export function ContainersView(): React.JSX.Element {
                         <div className="container-meta">
                           <span>ID {container.id.slice(0, 12)}</span>
                           {container.ports && <span>{container.ports}</span>}
+                          {container.networks?.some((network) => network !== 'bridge') && (
+                            <span>
+                              net{' '}
+                              {container.networks
+                                .filter((network) => network !== 'bridge')
+                                .join(', ')}
+                            </span>
+                          )}
                         </div>
 
                         {running && containerStats && (

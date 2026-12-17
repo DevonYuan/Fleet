@@ -211,6 +211,11 @@ export interface ContainerVolume {
 
 export type ContainerRestartPolicy = 'no' | 'on-failure' | 'unless-stopped' | 'always'
 
+export interface ContainerNetworkAttachment {
+  name: string
+  alias?: string
+}
+
 export interface ContainerConfig {
   image: string
   name: string
@@ -221,6 +226,7 @@ export interface ContainerConfig {
   volumes?: ContainerVolume[]
   restartPolicy?: ContainerRestartPolicy
   command?: string[]
+  network?: ContainerNetworkAttachment
 }
 
 export interface ContainerInfo {
@@ -231,6 +237,7 @@ export interface ContainerInfo {
   status: string
   ports: string
   portMappings: ContainerPortMapping[]
+  networks: string[]
   createdAt: string
   command: string
   managed: boolean
@@ -343,5 +350,209 @@ export interface ImageTransferResult {
   image?: string
   alreadyPresent?: boolean
   output?: string
+  error?: string
+}
+
+export interface ComposeProjectFile {
+  path: string
+  contentBase64: string
+}
+
+export interface ComposeProjectDeployRequest {
+  deviceId: string
+  name: string
+  composeContent: string
+  files?: ComposeProjectFile[]
+}
+
+export interface ComposeProject {
+  id: string
+  name: string
+  slug: string
+  deviceId: string
+  remoteDir: string
+  composeFile: string
+  files: string[]
+  createdAt: string
+  updatedAt: string
+  lastDeployedAt?: string
+}
+
+export interface ComposeProjectService {
+  name: string
+  containerName?: string
+  state: string
+  status?: string
+  image?: string
+  health?: string
+  ports?: string
+}
+
+export interface ProjectDeployResult {
+  ok: boolean
+  project?: ComposeProject
+  output?: string
+  error?: string
+}
+
+export interface ProjectStatusResult {
+  ok: boolean
+  projectId: string
+  deviceId?: string
+  services: ComposeProjectService[]
+  error?: string
+}
+
+export type ProjectAction = 'up' | 'stop' | 'restart' | 'down'
+
+export interface ProjectActionRequest {
+  projectId: string
+  action: ProjectAction
+}
+
+export interface ProjectOperationResult {
+  ok: boolean
+  project?: ComposeProject
+  output?: string
+  error?: string
+}
+
+export interface ProjectLogsResult {
+  ok: boolean
+  logs?: string
+  error?: string
+}
+
+export type SwarmRole = 'none' | 'manager' | 'worker'
+
+export interface SwarmNodeInfo {
+  id: string
+  hostname: string
+  role: 'manager' | 'worker'
+  status: string
+  availability: string
+  managerStatus?: string
+  engineVersion?: string
+  self?: boolean
+}
+
+export interface SwarmInfo {
+  ok: boolean
+  deviceId: string
+  role: SwarmRole
+  controlAvailable: boolean
+  localNodeState?: string
+  nodeId?: string
+  nodeAddr?: string
+  clusterId?: string
+  nodesCount?: number
+  managersCount?: number
+  managerAddr?: string
+  managerDeviceId?: string
+  nodes?: SwarmNodeInfo[]
+  error?: string
+}
+
+export interface SwarmInitRequest {
+  deviceId: string
+  advertiseAddr?: string
+  confirmed: boolean
+}
+
+export interface SwarmInitResult {
+  ok: boolean
+  info?: SwarmInfo
+  workerToken?: string
+  managerAddr?: string
+  output?: string
+  error?: string
+}
+
+export type SwarmJoinRole = 'worker' | 'manager'
+
+export interface SwarmJoinTokenResult {
+  ok: boolean
+  token?: string
+  managerAddr?: string
+  error?: string
+}
+
+export interface SwarmJoinRequest {
+  deviceId: string
+  managerAddr: string
+  token: string
+  advertiseAddr?: string
+  confirmed: boolean
+}
+
+export interface SwarmJoinResult {
+  ok: boolean
+  info?: SwarmInfo
+  output?: string
+  error?: string
+}
+
+export interface SwarmLeaveRequest {
+  deviceId: string
+  confirmed: boolean
+}
+
+export interface SwarmLeaveResult {
+  ok: boolean
+  info?: SwarmInfo
+  output?: string
+  error?: string
+}
+
+export interface SwarmNodeRemoveRequest {
+  deviceId: string
+  nodeId: string
+  confirmed: boolean
+}
+
+export interface SwarmNodeRemoveResult {
+  ok: boolean
+  error?: string
+}
+
+export interface OverlayNetworkInfo {
+  id: string
+  name: string
+  driver: string
+  scope: string
+  attachable: boolean
+  encrypted: boolean
+  internal?: boolean
+  created?: string
+}
+
+export interface OverlayNetworkListResult {
+  ok: boolean
+  networks: OverlayNetworkInfo[]
+  managerDeviceId?: string
+  error?: string
+}
+
+export interface OverlayNetworkCreateRequest {
+  deviceId: string
+  name: string
+  encrypted?: boolean
+  confirmed: boolean
+}
+
+export interface OverlayNetworkCreateResult {
+  ok: boolean
+  network?: OverlayNetworkInfo
+  error?: string
+}
+
+export interface OverlayNetworkRemoveRequest {
+  deviceId: string
+  networkId: string
+  confirmed: boolean
+}
+
+export interface OverlayNetworkRemoveResult {
+  ok: boolean
   error?: string
 }

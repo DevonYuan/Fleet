@@ -33,6 +33,8 @@ const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/
 const ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/
 const CONTAINER_ID_PATTERN = /^[a-fA-F0-9]{12,64}$/
 const VOLUME_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/
+const NETWORK_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/
+const NETWORK_ALIAS_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/
 
 const environments = new Map<string, DockerEnvironment>()
 const environmentListeners = new Set<(environment: DockerEnvironment) => void>()
@@ -303,6 +305,11 @@ function parseContainerLine(line: string): ContainerInfo | null {
   const name = (names.split(',')[0] ?? id).replace(/^\//, '')
   const ports = typeof raw.Ports === 'string' ? raw.Ports : ''
   const labels = typeof raw.Labels === 'string' ? raw.Labels : ''
+  const networksRaw = typeof raw.Networks === 'string' ? raw.Networks : ''
+  const networks = networksRaw
+    .split(',')
+    .map((network) => network.trim())
+    .filter(Boolean)
 
   return {
     id,
@@ -312,6 +319,7 @@ function parseContainerLine(line: string): ContainerInfo | null {
     status: typeof raw.Status === 'string' ? raw.Status : '',
     ports,
     portMappings: parsePortMappings(ports),
+    networks,
     createdAt: typeof raw.CreatedAt === 'string' ? raw.CreatedAt : '',
     command: typeof raw.Command === 'string' ? raw.Command : '',
     managed: labels
@@ -477,6 +485,7 @@ interface InspectContainer {
   Mounts?: InspectMount[] | null
   NetworkSettings?: {
     Ports?: Record<string, InspectPortBinding[] | null> | null
+    Networks?: Record<string, { Aliases?: string[] | null } | null> | null
   } | null
   State?: { Running?: boolean; Status?: string } | null
 }
@@ -633,6 +642,38 @@ function buildInspectRunArgs(
     args.push('-v', `${source}:${destination}${mount.RW === false ? ':ro' : ''}`)
   }
 
+  // Preserve a user-defined network (for example a Swarm overlay network) and
+  // its aliases so recreating the container keeps cross-device connectivity.
+  const inspectedNetworks = inspected.NetworkSettings?.Networks
+  if (inspectedNetworks && typeof inspectedNetworks === 'object') {
+    for (const [networkName, endpoint] of Object.entries(inspectedNetworks)) {
+      if (
+        !networkName ||
+        networkName === 'bridge' ||
+        networkName === 'host' ||
+        networkName === 'none' ||
+        !NETWORK_NAME_PATTERN.test(networkName)
+      ) {
+        continue
+      }
+      args.push('--network', networkName)
+      const aliases = Array.isArray(endpoint?.Aliases) ? endpoint!.Aliases : []
+      const added = new Set<string>()
+      for (const alias of aliases) {
+        if (
+          typeof alias !== 'string' ||
+          added.has(alias) ||
+          !NETWORK_ALIAS_PATTERN.test(alias)
+        ) {
+          continue
+        }
+        added.add(alias)
+        args.push('--network-alias', alias)
+      }
+      break
+    }
+  }
+
   const user = config?.User?.trim()
   if (user) args.push('--user', user)
   const workdir = config?.WorkingDir?.trim()
@@ -744,6 +785,27 @@ export async function createContainer(
       ? config.restartPolicy
       : DEFAULT_RESTART_POLICY
 
+  let networkName: string | undefined
+  let networkAlias: string | undefined
+  if (config.network) {
+    const candidate = config.network.name?.trim() ?? ''
+    if (!NETWORK_NAME_PATTERN.test(candidate)) {
+      return { ok: false, error: 'Enter a valid Docker network name.' }
+    }
+    networkName = candidate
+    const aliasCandidate = config.network.alias?.trim()
+    if (aliasCandidate) {
+      if (!NETWORK_ALIAS_PATTERN.test(aliasCandidate)) {
+        return {
+          ok: false,
+          error:
+            'Network aliases may only contain letters, digits, underscores, periods and hyphens (64 characters max).'
+        }
+      }
+      networkAlias = aliasCandidate
+    }
+  }
+
   const explicitPortSpecs = portsResult.specs ?? []
   let autoContainerPort: number | undefined
   if (explicitPortSpecs.length === 0) {
@@ -764,6 +826,10 @@ export async function createContainer(
   if (cpus !== undefined) args.push('--cpus', String(cpus))
   if (memoryMb !== undefined) args.push('--memory', `${memoryMb}m`)
   for (const envValue of envResult.values) args.push('-e', envValue)
+  if (networkName) {
+    args.push('--network', networkName)
+    if (networkAlias) args.push('--network-alias', networkAlias)
+  }
   for (const portSpec of explicitPortSpecs) args.push('-p', portSpec)
   if (autoContainerPort !== undefined) {
     args.push('-p', `127.0.0.1::${autoContainerPort}/tcp`)

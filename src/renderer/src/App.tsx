@@ -3,13 +3,24 @@ import { ContainersView } from './components/ContainersView'
 import { DevicesView } from './components/DevicesView'
 import { ErrorBoundary } from './components/ErrorBoundary'
 import { JetHome } from './components/JetHome'
+import { NetworksView } from './components/NetworksView'
+import { ProjectsView } from './components/ProjectsView'
 
-type Section = 'home' | 'devices' | 'containers' | 'databases' | 'storage' | 'projects' | 'settings'
+type Section =
+  | 'home'
+  | 'devices'
+  | 'containers'
+  | 'networks'
+  | 'databases'
+  | 'storage'
+  | 'projects'
+  | 'settings'
 
 const navItems: { id: Section; label: string }[] = [
   { id: 'home', label: 'Overview' },
   { id: 'devices', label: 'Devices' },
   { id: 'containers', label: 'Containers' },
+  { id: 'networks', label: 'Networks' },
   { id: 'databases', label: 'Databases' },
   { id: 'storage', label: 'Storage' },
   { id: 'projects', label: 'Projects' }
@@ -33,6 +44,12 @@ const sectionCopy: Record<Section, { title: string; description: string; icon: s
     description:
       'Run Docker images, Dockerfiles and Compose projects on any connected computer. Localhost URLs are handled for you.',
     icon: '▣'
+  },
+  networks: {
+    title: 'Networks',
+    description:
+      'Connect containers across devices with encrypted Docker Swarm overlay networks and service discovery.',
+    icon: '⇄'
   },
   databases: {
     title: 'Databases',
@@ -107,6 +124,10 @@ export default function App(): React.JSX.Element {
             <DevicesView />
           ) : section === 'containers' ? (
             <ContainersView />
+          ) : section === 'networks' ? (
+            <NetworksView />
+          ) : section === 'projects' ? (
+            <ProjectsView />
           ) : (
             <section className="panel" key={section}>
               <div className="panel-icon" aria-hidden="true">

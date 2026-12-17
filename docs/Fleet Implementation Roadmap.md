@@ -4,17 +4,17 @@
 
 Fleet is a free, open-source, account-free personal cloud platform for provisioning Docker containers, databases, and object storage on the user's existing computers. The immediate objective is a functional distributed container management platform; user-defined policies and local AI will come after the core functionality.
 
-As of December 17, 2026, Phase 1 device management and Phase 2 remote Docker management are implemented: Fleet keeps persistent SSH sessions, detects Docker/Compose availability with setup guidance, provisions and manages containers through the Docker CLI over SSH, and opens localhost SSH tunnels for loopback-published ports. New containers without explicit port mappings automatically publish their first exposed TCP port on the remote loopback interface, and existing containers without a published TCP port can be recreated with a loopback-published port from the Containers view. Docker images available to the primary computer’s Docker daemon can be listed and streamed to a connected device over SSH, then run from the Containers view. End-to-end verification against physical devices remains pending.
+As of December 17, 2026, Phases 1–4 are implemented: Fleet keeps persistent SSH sessions, detects Docker/Compose availability with setup guidance, provisions and manages containers through the Docker CLI over SSH, and opens localhost SSH tunnels for loopback-published ports. New containers without explicit port mappings automatically publish their first exposed TCP port on the remote loopback interface, and existing containers without a published TCP port can be recreated with a loopback-published port from the Containers view. Docker images available to the primary computer’s Docker daemon can be listed and streamed to a connected device over SSH, then run from the Containers view. Compose projects can be imported as YAML or as a folder, uploaded over SFTP to the device, deployed and managed with `docker compose`, with per-service status and logs; services communicate by name on the project’s Compose network. Phase 4 adds an experimental cross-device networking layer: the Networks view initializes a Docker Swarm manager, issues worker join tokens and joins devices after explicit confirmation, creates encrypted attachable overlay networks, and containers can be attached to those networks with aliases from the Containers view. Phases 1–4 were verified locally against Multipass Ubuntu VMs acting as remote devices (including a two-VM Swarm cluster with bidirectional cross-host service-name resolution and recovery after worker and manager VM restarts); verification against physical devices remains pending.
 
 ## Roadmap overview
 
 | Phase | Milestone | Status |
 | --- | --- | --- |
-| 1 | Device management and SSH | Implemented; verification pending |
-| 2 | Remote Docker management | Implemented; verification pending |
-| 3 | Single-host container networking | Next |
-| 4 | Cross-device container networking | Planned |
-| 5 | Workload orchestration | Planned |
+| 1 | Device management and SSH | Implemented; verified on Multipass VM |
+| 2 | Remote Docker management | Implemented; verified on Multipass VM |
+| 3 | Single-host container networking | Implemented; verified on Multipass VM |
+| 4 | Cross-device container networking | Implemented (experimental); verified on two local Multipass VMs |
+| 5 | Workload orchestration | Next |
 | 6 | Managed databases and object storage | Planned |
 | 7 | Custom policies and local AI | Deferred |
 
@@ -136,6 +136,8 @@ References: [Networking in Compose](https://docs.docker.com/compose/how-tos/netw
 
 **Completion criteria:** Deploy a multi-container project on one Linux host and verify that its services communicate using service names.
 
+**Status:** Implemented and verified on an Ubuntu Multipass VM. Fleet imports a Compose file or project folder, validates and uploads files over SFTP to `~/.fleet/projects/<id>`, and runs `docker compose` for deploy, up, stop, restart, down, status, logs, and removal. The `test/multipass/compose-demo` fixture deploys Redis plus a dependent `pinger` service; its logs show `redis says: PONG`, confirming health-check ordering and service-name resolution on the project network.
+
 ## Phase 4 — Connect containers across physical devices
 
 **Goal:** Allow services belonging to the same project to run on different computers.
@@ -171,6 +173,8 @@ Docker bridge networks are local to a single host; cross-host networking needs a
 - Test network interruptions, shutdowns, restarts, and manager availability.
 
 Swarm does not solve NAT traversal or reliable cross-internet access by itself. It is an experiment, not a permanent architectural commitment.
+
+**Implementation (experimental):** The **Networks** view exposes Swarm membership and overlay networks. Initializing a manager, joining a worker, leaving the Swarm, removing a node entry, and creating or removing overlay networks each require an explicit in-app confirmation; Fleet never edits firewall settings. Encrypted, attachable overlay networks default to encrypted traffic. The **Containers** view can attach a new standalone container to an overlay network with an optional alias, and recreated containers keep their network attachment and aliases. Standalone containers on different Swarm hosts resolve each other by container name or alias and communicate over the overlay network.
 
 Reference: [Docker overlay network driver](https://docs.docker.com/engine/network/drivers/overlay/).
 

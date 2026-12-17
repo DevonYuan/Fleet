@@ -1,5 +1,7 @@
 import type {
   AppInfo,
+  ComposeProject,
+  ComposeProjectDeployRequest,
   ContainerActionRequest,
   ContainerConfig,
   ContainerInspectResult,
@@ -18,8 +20,18 @@ import type {
   LocalDeviceInfo,
   LocalDockerImageListResult,
   LocalTunnelInfo,
+  OverlayNetworkCreateRequest,
+  OverlayNetworkCreateResult,
+  OverlayNetworkListResult,
+  OverlayNetworkRemoveRequest,
+  OverlayNetworkRemoveResult,
   PairedDevice,
   PairedDeviceRemovalResult,
+  ProjectActionRequest,
+  ProjectDeployResult,
+  ProjectLogsResult,
+  ProjectOperationResult,
+  ProjectStatusResult,
   SshConnectionOptions,
   SshDiscoveryResult,
   SshExecResult,
@@ -30,6 +42,17 @@ import type {
   SshServerToggleResult,
   SshStatus,
   SshTestResult,
+  SwarmInfo,
+  SwarmInitRequest,
+  SwarmInitResult,
+  SwarmJoinRequest,
+  SwarmJoinResult,
+  SwarmJoinRole,
+  SwarmJoinTokenResult,
+  SwarmLeaveRequest,
+  SwarmLeaveResult,
+  SwarmNodeRemoveRequest,
+  SwarmNodeRemoveResult,
   TunnelCloseResult,
   TunnelOpenResult
 } from '../shared/types'
@@ -103,6 +126,35 @@ declare global {
       onDeviceUpdated: (callback: (device: PairedDevice) => void) => () => void
       removePairedDevice: (id: string) => Promise<PairedDeviceRemovalResult>
       onSshPairProgress: (callback: (progress: SshPairProgress) => void) => () => void
+      listComposeProjects: () => Promise<ComposeProject[]>
+      deployComposeProject: (
+        request: ComposeProjectDeployRequest
+      ) => Promise<ProjectDeployResult>
+      getComposeProjectStatus: (projectId: string) => Promise<ProjectStatusResult>
+      composeProjectAction: (
+        request: ProjectActionRequest
+      ) => Promise<ProjectOperationResult>
+      getComposeProjectLogs: (
+        projectId: string,
+        tail?: number
+      ) => Promise<ProjectLogsResult>
+      removeComposeProject: (projectId: string) => Promise<ProjectOperationResult>
+      getSwarmInfo: (deviceId: string) => Promise<SwarmInfo>
+      initSwarm: (request: SwarmInitRequest) => Promise<SwarmInitResult>
+      getSwarmJoinToken: (
+        deviceId: string,
+        role?: SwarmJoinRole
+      ) => Promise<SwarmJoinTokenResult>
+      joinSwarm: (request: SwarmJoinRequest) => Promise<SwarmJoinResult>
+      leaveSwarm: (request: SwarmLeaveRequest) => Promise<SwarmLeaveResult>
+      removeSwarmNode: (request: SwarmNodeRemoveRequest) => Promise<SwarmNodeRemoveResult>
+      listOverlayNetworks: (deviceId: string) => Promise<OverlayNetworkListResult>
+      createOverlayNetwork: (
+        request: OverlayNetworkCreateRequest
+      ) => Promise<OverlayNetworkCreateResult>
+      removeOverlayNetwork: (
+        request: OverlayNetworkRemoveRequest
+      ) => Promise<OverlayNetworkRemoveResult>
     }
   }
 }

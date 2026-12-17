@@ -98,6 +98,21 @@
   color: var(--muted);
 }
 
+.containers-network-note {
+  margin: 0;
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.containers-network-note code {
+  padding: 1px 4px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  font-size: 10px;
+  color: var(--fg);
+}
+
 .containers-device-select {
   flex: 0 1 360px;
 }

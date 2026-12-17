@@ -1,6 +1,8 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
 import type {
   AppInfo,
+  ComposeProject,
+  ComposeProjectDeployRequest,
   ContainerActionRequest,
   ContainerConfig,
   ContainerInspectResult,
@@ -19,8 +21,18 @@ import type {
   LocalDeviceInfo,
   LocalDockerImageListResult,
   LocalTunnelInfo,
+  OverlayNetworkCreateRequest,
+  OverlayNetworkCreateResult,
+  OverlayNetworkListResult,
+  OverlayNetworkRemoveRequest,
+  OverlayNetworkRemoveResult,
   PairedDevice,
   PairedDeviceRemovalResult,
+  ProjectActionRequest,
+  ProjectDeployResult,
+  ProjectLogsResult,
+  ProjectOperationResult,
+  ProjectStatusResult,
   SshConnectionOptions,
   SshDiscoveryResult,
   SshExecResult,
@@ -31,6 +43,17 @@ import type {
   SshServerToggleResult,
   SshStatus,
   SshTestResult,
+  SwarmInfo,
+  SwarmInitRequest,
+  SwarmInitResult,
+  SwarmJoinRequest,
+  SwarmJoinResult,
+  SwarmJoinRole,
+  SwarmJoinTokenResult,
+  SwarmLeaveRequest,
+  SwarmLeaveResult,
+  SwarmNodeRemoveRequest,
+  SwarmNodeRemoveResult,
   TunnelCloseResult,
   TunnelOpenResult
 } from '../shared/types'
@@ -153,6 +176,47 @@ const fleet = {
   listTunnels: (): Promise<LocalTunnelInfo[]> => ipcRenderer.invoke('tunnels:list'),
   removePairedDevice: (id: string): Promise<PairedDeviceRemovalResult> =>
     ipcRenderer.invoke('ssh:remove-paired-device', id),
+  listComposeProjects: (): Promise<ComposeProject[]> =>
+    ipcRenderer.invoke('projects:list'),
+  deployComposeProject: (
+    request: ComposeProjectDeployRequest
+  ): Promise<ProjectDeployResult> => ipcRenderer.invoke('projects:deploy', request),
+  getComposeProjectStatus: (projectId: string): Promise<ProjectStatusResult> =>
+    ipcRenderer.invoke('projects:status', projectId),
+  composeProjectAction: (
+    request: ProjectActionRequest
+  ): Promise<ProjectOperationResult> => ipcRenderer.invoke('projects:action', request),
+  getComposeProjectLogs: (
+    projectId: string,
+    tail?: number
+  ): Promise<ProjectLogsResult> => ipcRenderer.invoke('projects:logs', projectId, tail),
+  removeComposeProject: (projectId: string): Promise<ProjectOperationResult> =>
+    ipcRenderer.invoke('projects:remove', projectId),
+  getSwarmInfo: (deviceId: string): Promise<SwarmInfo> =>
+    ipcRenderer.invoke('swarm:info', deviceId),
+  initSwarm: (request: SwarmInitRequest): Promise<SwarmInitResult> =>
+    ipcRenderer.invoke('swarm:init', request),
+  getSwarmJoinToken: (
+    deviceId: string,
+    role?: SwarmJoinRole
+  ): Promise<SwarmJoinTokenResult> =>
+    ipcRenderer.invoke('swarm:join-token', deviceId, role),
+  joinSwarm: (request: SwarmJoinRequest): Promise<SwarmJoinResult> =>
+    ipcRenderer.invoke('swarm:join', request),
+  leaveSwarm: (request: SwarmLeaveRequest): Promise<SwarmLeaveResult> =>
+    ipcRenderer.invoke('swarm:leave', request),
+  removeSwarmNode: (request: SwarmNodeRemoveRequest): Promise<SwarmNodeRemoveResult> =>
+    ipcRenderer.invoke('swarm:remove-node', request),
+  listOverlayNetworks: (deviceId: string): Promise<OverlayNetworkListResult> =>
+    ipcRenderer.invoke('swarm:list-networks', deviceId),
+  createOverlayNetwork: (
+    request: OverlayNetworkCreateRequest
+  ): Promise<OverlayNetworkCreateResult> =>
+    ipcRenderer.invoke('swarm:create-network', request),
+  removeOverlayNetwork: (
+    request: OverlayNetworkRemoveRequest
+  ): Promise<OverlayNetworkRemoveResult> =>
+    ipcRenderer.invoke('swarm:remove-network', request),
   onSshPairProgress: (callback: (progress: SshPairProgress) => void): (() => void) => {
     const listener = (_event: IpcRendererEvent, progress: SshPairProgress): void => {
       callback(progress)

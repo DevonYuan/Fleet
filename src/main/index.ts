@@ -1,6 +1,6 @@
 import { app, BrowserWindow, ipcMain, shell, type WebContents } from 'electron'
 import { join } from 'node:path'
-import type { AppInfo, ContainerActionRequest, ContainerConfig, ContainerInspectResult, ContainerListResult, ContainerLogsResult, ContainerPortPublishRequest, ContainerPortPublishResult, ContainerStats, DeviceConnectionStatus, DeviceExecRequest, DeviceSnapshot, DockerEnvironment, DockerOperationResult, ImageTransferResult, LocalDeviceInfo, LocalDockerImageListResult, LocalTunnelInfo, PairedDevice, PairedDeviceRemovalResult, SshConnectionOptions, SshDiscoveryResult, SshExecResult, SshPairProgress, SshPairRequest, SshPairResult, SshServerStatus, SshServerToggleResult, SshStatus, SshTestResult, TunnelCloseResult, TunnelOpenResult } from '../shared/types'
+import type { AppInfo, ComposeProject, ComposeProjectDeployRequest, ContainerActionRequest, ContainerConfig, ContainerInspectResult, ContainerListResult, ContainerLogsResult, ContainerPortPublishRequest, ContainerPortPublishResult, ContainerStats, DeviceConnectionStatus, DeviceExecRequest, DeviceSnapshot, DockerEnvironment, DockerOperationResult, ImageTransferResult, LocalDeviceInfo, LocalDockerImageListResult, LocalTunnelInfo, OverlayNetworkCreateRequest, OverlayNetworkCreateResult, OverlayNetworkListResult, OverlayNetworkRemoveRequest, OverlayNetworkRemoveResult, PairedDevice, PairedDeviceRemovalResult, ProjectActionRequest, ProjectDeployResult, ProjectLogsResult, ProjectOperationResult, ProjectStatusResult, SshConnectionOptions, SshDiscoveryResult, SshExecResult, SshPairProgress, SshPairRequest, SshPairResult, SshServerStatus, SshServerToggleResult, SshStatus, SshTestResult, SwarmInfo, SwarmInitRequest, SwarmInitResult, SwarmJoinRequest, SwarmJoinResult, SwarmJoinRole, SwarmJoinTokenResult, SwarmLeaveRequest, SwarmLeaveResult, SwarmNodeRemoveRequest, SwarmNodeRemoveResult, TunnelCloseResult, TunnelOpenResult } from '../shared/types'
 import { getLocalDeviceInfo } from './local-device'
 import { pairSshDevice, resolveSshHost } from './device-discovery'
 import {
@@ -31,9 +31,28 @@ import {
 } from './docker'
 import { listLocalDockerImages, transferImageToDevice } from './local-images'
 import { deletePairedDevice, getPairedDeviceById, listPairedDevices } from './paired-devices'
+import {
+  composeProjectAction,
+  deployComposeProject,
+  getComposeProjectLogs,
+  getComposeProjectStatus,
+  listComposeProjects,
+  removeComposeProject
+} from './projects'
 import { execOverSsh, getSshStatus, testSshConnection } from './ssh'
 import { revokeSshConnections } from './ssh-connections'
 import { getSshServerStatus, setSshServerEnabled, watchSshServerStatus } from './ssh-server'
+import {
+  createOverlayNetwork,
+  getSwarmInfo,
+  getSwarmJoinToken,
+  initSwarm,
+  joinSwarm,
+  leaveSwarm,
+  listOverlayNetworks,
+  removeOverlayNetwork,
+  removeSwarmNode
+} from './swarm'
 import {
   closeAllTunnels,
   closeDeviceTunnels,
@@ -205,6 +224,73 @@ function registerIpcHandlers(): void {
     'docker:stats',
     (_event, deviceId: string, containerId: string): Promise<ContainerStats> =>
       getContainerStats(deviceId, containerId)
+  )
+  ipcMain.handle('projects:list', (): Promise<ComposeProject[]> => listComposeProjects())
+  ipcMain.handle(
+    'projects:deploy',
+    (_event, request: ComposeProjectDeployRequest): Promise<ProjectDeployResult> =>
+      deployComposeProject(request)
+  )
+  ipcMain.handle(
+    'projects:status',
+    (_event, projectId: string): Promise<ProjectStatusResult> =>
+      getComposeProjectStatus(projectId)
+  )
+  ipcMain.handle(
+    'projects:action',
+    (_event, request: ProjectActionRequest): Promise<ProjectOperationResult> =>
+      composeProjectAction(request)
+  )
+  ipcMain.handle(
+    'projects:logs',
+    (_event, projectId: string, tail?: number): Promise<ProjectLogsResult> =>
+      getComposeProjectLogs(projectId, tail)
+  )
+  ipcMain.handle(
+    'projects:remove',
+    (_event, projectId: string): Promise<ProjectOperationResult> =>
+      removeComposeProject(projectId)
+  )
+  ipcMain.handle(
+    'swarm:info',
+    (_event, deviceId: string): Promise<SwarmInfo> => getSwarmInfo(deviceId)
+  )
+  ipcMain.handle(
+    'swarm:init',
+    (_event, request: SwarmInitRequest): Promise<SwarmInitResult> => initSwarm(request)
+  )
+  ipcMain.handle(
+    'swarm:join-token',
+    (_event, deviceId: string, role?: SwarmJoinRole): Promise<SwarmJoinTokenResult> =>
+      getSwarmJoinToken(deviceId, role ?? 'worker')
+  )
+  ipcMain.handle(
+    'swarm:join',
+    (_event, request: SwarmJoinRequest): Promise<SwarmJoinResult> => joinSwarm(request)
+  )
+  ipcMain.handle(
+    'swarm:leave',
+    (_event, request: SwarmLeaveRequest): Promise<SwarmLeaveResult> => leaveSwarm(request)
+  )
+  ipcMain.handle(
+    'swarm:remove-node',
+    (_event, request: SwarmNodeRemoveRequest): Promise<SwarmNodeRemoveResult> =>
+      removeSwarmNode(request)
+  )
+  ipcMain.handle(
+    'swarm:list-networks',
+    (_event, deviceId: string): Promise<OverlayNetworkListResult> =>
+      listOverlayNetworks(deviceId)
+  )
+  ipcMain.handle(
+    'swarm:create-network',
+    (_event, request: OverlayNetworkCreateRequest): Promise<OverlayNetworkCreateResult> =>
+      createOverlayNetwork(request)
+  )
+  ipcMain.handle(
+    'swarm:remove-network',
+    (_event, request: OverlayNetworkRemoveRequest): Promise<OverlayNetworkRemoveResult> =>
+      removeOverlayNetwork(request)
   )
   ipcMain.handle(
     'tunnels:open',
