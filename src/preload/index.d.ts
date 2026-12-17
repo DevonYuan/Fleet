@@ -1,8 +1,14 @@
 import type {
   AppInfo,
   LocalDeviceInfo,
+  PairedDevice,
+  PairedDeviceRemovalResult,
   SshConnectionOptions,
+  SshDiscoveryResult,
   SshExecResult,
+  SshPairProgress,
+  SshPairRequest,
+  SshPairResult,
   SshServerStatus,
   SshServerToggleResult,
   SshStatus,
@@ -20,6 +26,11 @@ declare global {
       onSshServerStatus: (callback: (status: SshServerStatus) => void) => () => void
       testSshConnection: (options: SshConnectionOptions) => Promise<SshTestResult>
       execSsh: (options: SshConnectionOptions, command: string) => Promise<SshExecResult>
+      resolveSshHost: (hostname: string) => Promise<SshDiscoveryResult>
+      pairSshDevice: (request: SshPairRequest) => Promise<SshPairResult>
+      getPairedDevices: () => Promise<PairedDevice[]>
+      removePairedDevice: (id: string) => Promise<PairedDeviceRemovalResult>
+      onSshPairProgress: (callback: (progress: SshPairProgress) => void) => () => void
     }
   }
 }

@@ -1,12 +1,17 @@
 import { useEffect, useRef, useState } from 'react'
-import type { LocalDeviceInfo, SshServerStatus } from '@shared/types'
+import type { LocalDeviceInfo, PairedDevice, SshServerStatus } from '@shared/types'
+import { AddDeviceDialog } from './AddDeviceDialog'
 import { DeviceGraph } from './DeviceGraph'
 import { DotGrid } from './DotGrid'
+import { RemoveDeviceDialog } from './RemoveDeviceDialog'
 import './devices.css'
 
 export function DevicesView(): React.JSX.Element {
   const [device, setDevice] = useState<LocalDeviceInfo | null>(null)
   const [server, setServer] = useState<SshServerStatus | null>(null)
+  const [pairedDevices, setPairedDevices] = useState<PairedDevice[]>([])
+  const [showAddDevice, setShowAddDevice] = useState(false)
+  const [removeTarget, setRemoveTarget] = useState<PairedDevice | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [toggleError, setToggleError] = useState('')
@@ -23,9 +28,15 @@ export function DevicesView(): React.JSX.Element {
 
     async function load(): Promise<void> {
       try {
-        const localDevice = await api!.getLocalDevice!()
+        const [localDevice, paired] = await Promise.all([
+          api!.getLocalDevice!(),
+          typeof api!.getPairedDevices === 'function'
+            ? api!.getPairedDevices()
+            : Promise.resolve<PairedDevice[]>([])
+        ])
         if (cancelled) return
         setDevice(localDevice)
+        setPairedDevices(paired)
 
         if (typeof api!.getSshServerStatus === 'function') {
           const serverStatus = await api!.getSshServerStatus()
@@ -77,6 +88,21 @@ export function DevicesView(): React.JSX.Element {
     }
   }
 
+  function handlePaired(paired: PairedDevice): void {
+    setPairedDevices((previous) => {
+      const rest = previous.filter(
+        (item) =>
+          item.id !== paired.id &&
+          !(item.address === paired.address && item.port === paired.port)
+      )
+      return [...rest, paired]
+    })
+  }
+
+  function handleRemoved(id: string): void {
+    setPairedDevices((previous) => previous.filter((item) => item.id !== id))
+  }
+
   const name = device?.name || 'This computer'
   const sshOn = server?.enabled === true
   const statusLabel = !server
@@ -97,13 +123,80 @@ export function DevicesView(): React.JSX.Element {
   return (
     <div className="devices-view">
       <DotGrid />
-      <DeviceGraph labelRef={labelRef} />
+      <DeviceGraph
+        labelRef={labelRef}
+        pairedDevices={pairedDevices}
+        onDeviceClick={setRemoveTarget}
+      />
 
-      <header className="devices-head">
-        <div className="eyebrow">Devices</div>
-        <h1>Just this computer</h1>
-        <p>Other computers will appear here once you connect to them over SSH.</p>
-      </header>
+      <div className="devices-left">
+        <header className="devices-head">
+          <div className="eyebrow">Devices</div>
+          <h1>
+            {pairedDevices.length === 0 ? 'Just this computer' : `${pairedDevices.length + 1} devices`}
+          </h1>
+          <p>
+            {pairedDevices.length === 0
+              ? 'Other computers will appear here once you connect to them over SSH.'
+              : 'This computer and every device paired over SSH.'}
+          </p>
+        </header>
+
+        {pairedDevices.length > 0 && (
+          <section className="devices-paired" aria-label="Paired devices">
+            {pairedDevices.map((paired) => (
+              <article className="paired-card" key={paired.id}>
+                <div className="paired-card-head">
+                  <i className="paired-dot" aria-hidden="true" />
+                  <div>
+                    <h3>{paired.name}</h3>
+                    <p>
+                      {paired.hostname} · {paired.address}:{paired.port}
+                    </p>
+                  </div>
+                  <button
+                    className="paired-remove"
+                    type="button"
+                    onClick={() => setRemoveTarget(paired)}
+                    aria-label={`Remove ${paired.name}`}
+                  >
+                    Remove
+                  </button>
+                </div>
+                <div className="paired-meta">
+                  <span>
+                    {paired.os ?? 'SSH host'}
+                    {paired.arch ? ` · ${paired.arch}` : ''}
+                  </span>
+                  <span>user {paired.username}</span>
+                </div>
+                {(paired.cores !== undefined ||
+                  paired.totalMemGb !== undefined ||
+                  paired.freeDiskGb !== undefined) && (
+                  <div className="stat3 paired-stats">
+                    <div>
+                      <small>Cores</small>
+                      <b>{paired.cores ?? '—'}</b>
+                    </div>
+                    <div>
+                      <small>Memory</small>
+                      <b>
+                        {paired.totalMemGb !== undefined ? `${paired.totalMemGb} GB` : '—'}
+                      </b>
+                    </div>
+                    <div>
+                      <small>Free disk</small>
+                      <b>
+                        {paired.freeDiskGb !== undefined ? `${paired.freeDiskGb} GB` : '—'}
+                      </b>
+                    </div>
+                  </div>
+                )}
+              </article>
+            ))}
+          </section>
+        )}
+      </div>
 
       <div className="devices-label" ref={labelRef}>
         <span>{name}</span>
@@ -158,6 +251,14 @@ export function DevicesView(): React.JSX.Element {
           {buttonLabel}
         </button>
 
+        <button
+          className="add-device"
+          type="button"
+          onClick={() => setShowAddDevice(true)}
+        >
+          Add Device
+        </button>
+
         {toggleError && (
           <p className="ssh-error" role="alert">
             {toggleError}
@@ -165,9 +266,28 @@ export function DevicesView(): React.JSX.Element {
         )}
       </div>
 
-      <div className="devices-hint">Drag to orbit · Scroll to zoom</div>
+      <div className="devices-hint">
+        {pairedDevices.length > 0
+          ? 'Drag to orbit · Scroll to zoom · Click a connected device to remove it'
+          : 'Drag to orbit · Scroll to zoom'}
+      </div>
 
       {error && <div className="err">{error}</div>}
+
+      {showAddDevice && (
+        <AddDeviceDialog
+          onClose={() => setShowAddDevice(false)}
+          onPaired={handlePaired}
+        />
+      )}
+
+      {removeTarget && (
+        <RemoveDeviceDialog
+          device={removeTarget}
+          onClose={() => setRemoveTarget(null)}
+          onRemoved={handleRemoved}
+        />
+      )}
     </div>
   )
 }
