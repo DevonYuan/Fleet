@@ -32,7 +32,9 @@ cleanup() {
     kill "$TUNNEL_PID" 2>/dev/null || true
     wait "$TUNNEL_PID" 2>/dev/null || true
   fi
-  "${SSH[@]}" "docker rm -f ${CONTAINER} >/dev/null 2>&1 || true" || true
+  # Remove the container and the loaded image so Fleet's "already present"
+  # check does not skip the transfer during UI testing.
+  "${SSH[@]}" "docker rm -f ${CONTAINER} >/dev/null 2>&1 || true; docker image rm ${IMAGE} >/dev/null 2>&1 || true" || true
 }
 trap cleanup EXIT
 
