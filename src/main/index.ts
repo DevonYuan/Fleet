@@ -1,6 +1,6 @@
 import { app, BrowserWindow, ipcMain, shell, type WebContents } from 'electron'
 import { join } from 'node:path'
-import type { AppInfo, DeviceConnectionStatus, DeviceExecRequest, DeviceSnapshot, LocalDeviceInfo, PairedDevice, PairedDeviceRemovalResult, SshConnectionOptions, SshDiscoveryResult, SshExecResult, SshPairProgress, SshPairRequest, SshPairResult, SshServerStatus, SshServerToggleResult, SshStatus, SshTestResult } from '../shared/types'
+import type { AppInfo, ContainerActionRequest, ContainerConfig, ContainerInspectResult, ContainerListResult, ContainerLogsResult, ContainerStats, DeviceConnectionStatus, DeviceExecRequest, DeviceSnapshot, DockerEnvironment, DockerOperationResult, LocalDeviceInfo, LocalTunnelInfo, PairedDevice, PairedDeviceRemovalResult, SshConnectionOptions, SshDiscoveryResult, SshExecResult, SshPairProgress, SshPairRequest, SshPairResult, SshServerStatus, SshServerToggleResult, SshStatus, SshTestResult, TunnelCloseResult, TunnelOpenResult } from '../shared/types'
 import { getLocalDeviceInfo } from './local-device'
 import { pairSshDevice, resolveSshHost } from './device-discovery'
 import {
@@ -15,10 +15,30 @@ import {
   startDeviceConnections,
   stopDeviceConnections
 } from './device-connections'
+import {
+  checkDockerEnvironment,
+  createContainer,
+  getContainerLogs,
+  getContainerStats,
+  getDockerEnvironment,
+  getDockerEnvironments,
+  inspectContainer,
+  listContainers,
+  markDockerOffline,
+  onDockerEnvironmentChange,
+  performContainerAction
+} from './docker'
 import { deletePairedDevice, getPairedDeviceById, listPairedDevices } from './paired-devices'
 import { execOverSsh, getSshStatus, testSshConnection } from './ssh'
 import { revokeSshConnections } from './ssh-connections'
 import { getSshServerStatus, setSshServerEnabled, watchSshServerStatus } from './ssh-server'
+import {
+  closeAllTunnels,
+  closeDeviceTunnels,
+  closeTunnel,
+  listTunnels,
+  openTunnel
+} from './ssh-tunnels'
 
 function sendPairProgress(sender: WebContents, progress: SshPairProgress): void {
   if (!sender.isDestroyed()) {
@@ -129,6 +149,60 @@ function registerIpcHandlers(): void {
     'devices:exec',
     (_event, request: DeviceExecRequest): Promise<SshExecResult> => execOnDeviceRequest(request)
   )
+  ipcMain.handle('docker:environments', (): DockerEnvironment[] => getDockerEnvironments())
+  ipcMain.handle(
+    'docker:environment',
+    (_event, deviceId: string): DockerEnvironment => getDockerEnvironment(deviceId)
+  )
+  ipcMain.handle(
+    'docker:check',
+    (_event, deviceId: string): Promise<DockerEnvironment> =>
+      checkDockerEnvironment(deviceId, true)
+  )
+  ipcMain.handle(
+    'docker:list-containers',
+    (_event, deviceId: string): Promise<ContainerListResult> => listContainers(deviceId)
+  )
+  ipcMain.handle(
+    'docker:create-container',
+    (_event, deviceId: string, config: ContainerConfig): Promise<DockerOperationResult> =>
+      createContainer(deviceId, config)
+  )
+  ipcMain.handle(
+    'docker:container-action',
+    (_event, request: ContainerActionRequest): Promise<DockerOperationResult> =>
+      performContainerAction(request)
+  )
+  ipcMain.handle(
+    'docker:logs',
+    (_event, deviceId: string, containerId: string, tail?: number): Promise<ContainerLogsResult> =>
+      getContainerLogs(deviceId, containerId, tail)
+  )
+  ipcMain.handle(
+    'docker:inspect',
+    (_event, deviceId: string, containerId: string): Promise<ContainerInspectResult> =>
+      inspectContainer(deviceId, containerId)
+  )
+  ipcMain.handle(
+    'docker:stats',
+    (_event, deviceId: string, containerId: string): Promise<ContainerStats> =>
+      getContainerStats(deviceId, containerId)
+  )
+  ipcMain.handle(
+    'tunnels:open',
+    (
+      _event,
+      deviceId: string,
+      remotePort: number,
+      remoteHost?: string,
+      localPort?: number
+    ): Promise<TunnelOpenResult> => openTunnel(deviceId, remotePort, remoteHost, localPort)
+  )
+  ipcMain.handle(
+    'tunnels:close',
+    (_event, tunnelId: string): TunnelCloseResult => closeTunnel(tunnelId)
+  )
+  ipcMain.handle('tunnels:list', (): LocalTunnelInfo[] => listTunnels())
   ipcMain.handle(
     'ssh:remove-paired-device',
     async (_event, id: string): Promise<PairedDeviceRemovalResult> => {
@@ -179,13 +253,25 @@ app.whenReady().then(() => {
 
   const stopStatusListener = onDeviceStatusChange((status) => {
     broadcast('devices:status-changed', status)
+    if (status.state === 'connected') {
+      void checkDockerEnvironment(status.deviceId, true)
+    } else {
+      closeDeviceTunnels(status.deviceId)
+      if (status.state !== 'connecting') {
+        markDockerOffline(status.deviceId)
+      }
+    }
   })
   const stopUpdatedListener = onDeviceUpdated((device) => {
     broadcast('devices:updated', device)
   })
+  const stopDockerListener = onDockerEnvironmentChange((environment) => {
+    broadcast('docker:environment-changed', environment)
+  })
   stopDeviceListeners = () => {
     stopStatusListener()
     stopUpdatedListener()
+    stopDockerListener()
   }
 
   // Reconnect to previously paired devices without requiring manual pairing.
@@ -203,6 +289,7 @@ app.on('before-quit', () => {
   stopSshWatch = null
   stopDeviceListeners?.()
   stopDeviceListeners = null
+  closeAllTunnels()
   stopDeviceConnections()
 })
 

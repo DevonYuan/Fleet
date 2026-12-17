@@ -169,3 +169,134 @@ export interface PairedDeviceRemovalResult {
   revokedConnections: number
   error?: string
 }
+
+export type DockerState =
+  | 'available'
+  | 'not-installed'
+  | 'daemon-unavailable'
+  | 'permission-denied'
+  | 'unavailable'
+  | 'offline'
+  | 'unknown'
+
+export interface DockerEnvironment {
+  deviceId: string
+  state: DockerState
+  dockerAvailable: boolean
+  composeAvailable: boolean
+  dockerVersion?: string
+  composeVersion?: string
+  error?: string
+  composeError?: string
+  checkedAt?: string
+}
+
+export interface ContainerEnvVar {
+  key: string
+  value: string
+}
+
+export interface ContainerPortMapping {
+  hostIp?: string
+  hostPort: number
+  containerPort: number
+  protocol?: 'tcp' | 'udp'
+}
+
+export interface ContainerVolume {
+  source: string
+  target: string
+  readOnly?: boolean
+}
+
+export type ContainerRestartPolicy = 'no' | 'on-failure' | 'unless-stopped' | 'always'
+
+export interface ContainerConfig {
+  image: string
+  name: string
+  cpus?: number
+  memoryMb?: number
+  env?: ContainerEnvVar[]
+  ports?: ContainerPortMapping[]
+  volumes?: ContainerVolume[]
+  restartPolicy?: ContainerRestartPolicy
+  command?: string[]
+}
+
+export interface ContainerInfo {
+  id: string
+  name: string
+  image: string
+  state: string
+  status: string
+  ports: string
+  portMappings: ContainerPortMapping[]
+  createdAt: string
+  command: string
+  managed: boolean
+}
+
+export interface ContainerListResult {
+  ok: boolean
+  containers: ContainerInfo[]
+  error?: string
+}
+
+export interface DockerOperationResult {
+  ok: boolean
+  error?: string
+  containerId?: string
+  output?: string
+}
+
+export type ContainerAction = 'start' | 'stop' | 'restart' | 'remove'
+
+export interface ContainerActionRequest {
+  deviceId: string
+  containerId: string
+  action: ContainerAction
+  force?: boolean
+}
+
+export interface ContainerLogsResult {
+  ok: boolean
+  logs?: string
+  error?: string
+}
+
+export interface ContainerInspectResult {
+  ok: boolean
+  json?: string
+  error?: string
+}
+
+export interface ContainerStats {
+  ok: boolean
+  cpuPercent?: number
+  memoryUsage?: string
+  memoryPercent?: number
+  networkIO?: string
+  blockIO?: string
+  pids?: string
+  error?: string
+}
+
+export interface LocalTunnelInfo {
+  id: string
+  deviceId: string
+  localPort: number
+  remotePort: number
+  remoteHost: string
+  url: string
+}
+
+export interface TunnelOpenResult {
+  ok: boolean
+  tunnel?: LocalTunnelInfo
+  error?: string
+}
+
+export interface TunnelCloseResult {
+  ok: boolean
+  error?: string
+}

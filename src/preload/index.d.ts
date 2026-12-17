@@ -1,9 +1,18 @@
 import type {
   AppInfo,
+  ContainerActionRequest,
+  ContainerConfig,
+  ContainerInspectResult,
+  ContainerListResult,
+  ContainerLogsResult,
+  ContainerStats,
   DeviceConnectionStatus,
   DeviceExecOptions,
   DeviceSnapshot,
+  DockerEnvironment,
+  DockerOperationResult,
   LocalDeviceInfo,
+  LocalTunnelInfo,
   PairedDevice,
   PairedDeviceRemovalResult,
   SshConnectionOptions,
@@ -15,7 +24,9 @@ import type {
   SshServerStatus,
   SshServerToggleResult,
   SshStatus,
-  SshTestResult
+  SshTestResult,
+  TunnelCloseResult,
+  TunnelOpenResult
 } from '../shared/types'
 
 declare global {
@@ -33,6 +44,36 @@ declare global {
       pairSshDevice: (request: SshPairRequest) => Promise<SshPairResult>
       getPairedDevices: () => Promise<PairedDevice[]>
       getDeviceSnapshots: () => Promise<DeviceSnapshot[]>
+      getDockerEnvironments: () => Promise<DockerEnvironment[]>
+      getDockerEnvironment: (deviceId: string) => Promise<DockerEnvironment>
+      checkDockerEnvironment: (deviceId: string) => Promise<DockerEnvironment>
+      listContainers: (deviceId: string) => Promise<ContainerListResult>
+      createContainer: (
+        deviceId: string,
+        config: ContainerConfig
+      ) => Promise<DockerOperationResult>
+      containerAction: (request: ContainerActionRequest) => Promise<DockerOperationResult>
+      getContainerLogs: (
+        deviceId: string,
+        containerId: string,
+        tail?: number
+      ) => Promise<ContainerLogsResult>
+      inspectContainer: (
+        deviceId: string,
+        containerId: string
+      ) => Promise<ContainerInspectResult>
+      getContainerStats: (deviceId: string, containerId: string) => Promise<ContainerStats>
+      onDockerEnvironmentChange: (
+        callback: (environment: DockerEnvironment) => void
+      ) => () => void
+      openTunnel: (
+        deviceId: string,
+        remotePort: number,
+        remoteHost?: string,
+        localPort?: number
+      ) => Promise<TunnelOpenResult>
+      closeTunnel: (tunnelId: string) => Promise<TunnelCloseResult>
+      listTunnels: () => Promise<LocalTunnelInfo[]>
       getDeviceStatuses: () => Promise<DeviceConnectionStatus[]>
       reconnectDevice: (deviceId: string) => Promise<DeviceConnectionStatus>
       execOnDevice: (

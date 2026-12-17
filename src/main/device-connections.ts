@@ -15,6 +15,7 @@ import {
   updatePairedDeviceInfo
 } from './paired-devices'
 import { parseRemoteInfo, REMOTE_INFO_COMMAND } from './remote-info'
+import { shellQuote } from './shell'
 import { friendlySshError, hostKeyFingerprint } from './ssh'
 import { trackSshConnection } from './ssh-connections'
 
@@ -196,10 +197,6 @@ function scheduleRetry(record: ConnectionRecord, message: string): void {
     if (record.stopped) return
     void connectDevice(record.deviceId)
   }, delay)
-}
-
-function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, `'\\''`)}'`
 }
 
 function normalizeTimeout(value: number | undefined): number {
@@ -620,6 +617,16 @@ export async function execOnDevice(
 
 export async function execOnDeviceRequest(request: DeviceExecRequest): Promise<SshExecResult> {
   return execOnDevice(request.deviceId, request.command, request.options)
+}
+
+/**
+ * Returns the active ssh2 client for a connected device, or null when the
+ * device is not currently connected.
+ */
+export function getDeviceClient(deviceId: string): Client | null {
+  const record = records.get(deviceId)
+  if (!record || record.state !== 'connected' || !record.client) return null
+  return record.client
 }
 
 export function getDeviceStatuses(): DeviceConnectionStatus[] {

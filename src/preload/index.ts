@@ -1,10 +1,19 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
 import type {
   AppInfo,
+  ContainerActionRequest,
+  ContainerConfig,
+  ContainerInspectResult,
+  ContainerListResult,
+  ContainerLogsResult,
+  ContainerStats,
   DeviceConnectionStatus,
   DeviceExecOptions,
   DeviceSnapshot,
+  DockerEnvironment,
+  DockerOperationResult,
   LocalDeviceInfo,
+  LocalTunnelInfo,
   PairedDevice,
   PairedDeviceRemovalResult,
   SshConnectionOptions,
@@ -16,7 +25,9 @@ import type {
   SshServerStatus,
   SshServerToggleResult,
   SshStatus,
-  SshTestResult
+  SshTestResult,
+  TunnelCloseResult,
+  TunnelOpenResult
 } from '../shared/types'
 
 const fleet = {
@@ -68,6 +79,53 @@ const fleet = {
     ipcRenderer.on('devices:updated', listener)
     return () => ipcRenderer.removeListener('devices:updated', listener)
   },
+  getDockerEnvironments: (): Promise<DockerEnvironment[]> =>
+    ipcRenderer.invoke('docker:environments'),
+  getDockerEnvironment: (deviceId: string): Promise<DockerEnvironment> =>
+    ipcRenderer.invoke('docker:environment', deviceId),
+  checkDockerEnvironment: (deviceId: string): Promise<DockerEnvironment> =>
+    ipcRenderer.invoke('docker:check', deviceId),
+  listContainers: (deviceId: string): Promise<ContainerListResult> =>
+    ipcRenderer.invoke('docker:list-containers', deviceId),
+  createContainer: (
+    deviceId: string,
+    config: ContainerConfig
+  ): Promise<DockerOperationResult> =>
+    ipcRenderer.invoke('docker:create-container', deviceId, config),
+  containerAction: (request: ContainerActionRequest): Promise<DockerOperationResult> =>
+    ipcRenderer.invoke('docker:container-action', request),
+  getContainerLogs: (
+    deviceId: string,
+    containerId: string,
+    tail?: number
+  ): Promise<ContainerLogsResult> =>
+    ipcRenderer.invoke('docker:logs', deviceId, containerId, tail),
+  inspectContainer: (
+    deviceId: string,
+    containerId: string
+  ): Promise<ContainerInspectResult> =>
+    ipcRenderer.invoke('docker:inspect', deviceId, containerId),
+  getContainerStats: (deviceId: string, containerId: string): Promise<ContainerStats> =>
+    ipcRenderer.invoke('docker:stats', deviceId, containerId),
+  onDockerEnvironmentChange: (
+    callback: (environment: DockerEnvironment) => void
+  ): (() => void) => {
+    const listener = (_event: IpcRendererEvent, environment: DockerEnvironment): void => {
+      callback(environment)
+    }
+    ipcRenderer.on('docker:environment-changed', listener)
+    return () => ipcRenderer.removeListener('docker:environment-changed', listener)
+  },
+  openTunnel: (
+    deviceId: string,
+    remotePort: number,
+    remoteHost?: string,
+    localPort?: number
+  ): Promise<TunnelOpenResult> =>
+    ipcRenderer.invoke('tunnels:open', deviceId, remotePort, remoteHost, localPort),
+  closeTunnel: (tunnelId: string): Promise<TunnelCloseResult> =>
+    ipcRenderer.invoke('tunnels:close', tunnelId),
+  listTunnels: (): Promise<LocalTunnelInfo[]> => ipcRenderer.invoke('tunnels:list'),
   removePairedDevice: (id: string): Promise<PairedDeviceRemovalResult> =>
     ipcRenderer.invoke('ssh:remove-paired-device', id),
   onSshPairProgress: (callback: (progress: SshPairProgress) => void): (() => void) => {

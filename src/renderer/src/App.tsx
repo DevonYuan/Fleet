@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { ContainersView } from './components/ContainersView'
 import { DevicesView } from './components/DevicesView'
 import { ErrorBoundary } from './components/ErrorBoundary'
 import { JetHome } from './components/JetHome'
@@ -104,6 +105,8 @@ export default function App(): React.JSX.Element {
             <JetHome />
           ) : section === 'devices' ? (
             <DevicesView />
+          ) : section === 'containers' ? (
+            <ContainersView />
           ) : (
             <section className="panel" key={section}>
               <div className="panel-icon" aria-hidden="true">
