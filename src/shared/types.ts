@@ -247,6 +247,21 @@ export interface DockerOperationResult {
   error?: string
   containerId?: string
   output?: string
+  portMapping?: ContainerPortMapping
+}
+
+export interface ContainerPortPublishRequest {
+  deviceId: string
+  containerId: string
+  containerPort?: number
+  hostPort?: number
+}
+
+export interface ContainerPortPublishResult {
+  ok: boolean
+  error?: string
+  containerId?: string
+  portMapping?: ContainerPortMapping
 }
 
 export type ContainerAction = 'start' | 'stop' | 'restart' | 'remove'
@@ -298,5 +313,35 @@ export interface TunnelOpenResult {
 
 export interface TunnelCloseResult {
   ok: boolean
+  error?: string
+}
+
+export interface LocalDockerImage {
+  id: string
+  repository: string
+  tag: string
+  reference: string
+  size: string
+  createdAt?: string
+}
+
+export interface LocalDockerImageListResult {
+  ok: boolean
+  images: LocalDockerImage[]
+  error?: string
+}
+
+export interface ImageTransferProgress {
+  deviceId: string
+  image: string
+  bytesSent: number
+  phase: 'uploading'
+}
+
+export interface ImageTransferResult {
+  ok: boolean
+  image?: string
+  alreadyPresent?: boolean
+  output?: string
   error?: string
 }

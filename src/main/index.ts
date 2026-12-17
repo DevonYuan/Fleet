@@ -1,6 +1,6 @@
 import { app, BrowserWindow, ipcMain, shell, type WebContents } from 'electron'
 import { join } from 'node:path'
-import type { AppInfo, ContainerActionRequest, ContainerConfig, ContainerInspectResult, ContainerListResult, ContainerLogsResult, ContainerStats, DeviceConnectionStatus, DeviceExecRequest, DeviceSnapshot, DockerEnvironment, DockerOperationResult, LocalDeviceInfo, LocalTunnelInfo, PairedDevice, PairedDeviceRemovalResult, SshConnectionOptions, SshDiscoveryResult, SshExecResult, SshPairProgress, SshPairRequest, SshPairResult, SshServerStatus, SshServerToggleResult, SshStatus, SshTestResult, TunnelCloseResult, TunnelOpenResult } from '../shared/types'
+import type { AppInfo, ContainerActionRequest, ContainerConfig, ContainerInspectResult, ContainerListResult, ContainerLogsResult, ContainerPortPublishRequest, ContainerPortPublishResult, ContainerStats, DeviceConnectionStatus, DeviceExecRequest, DeviceSnapshot, DockerEnvironment, DockerOperationResult, ImageTransferResult, LocalDeviceInfo, LocalDockerImageListResult, LocalTunnelInfo, PairedDevice, PairedDeviceRemovalResult, SshConnectionOptions, SshDiscoveryResult, SshExecResult, SshPairProgress, SshPairRequest, SshPairResult, SshServerStatus, SshServerToggleResult, SshStatus, SshTestResult, TunnelCloseResult, TunnelOpenResult } from '../shared/types'
 import { getLocalDeviceInfo } from './local-device'
 import { pairSshDevice, resolveSshHost } from './device-discovery'
 import {
@@ -26,8 +26,10 @@ import {
   listContainers,
   markDockerOffline,
   onDockerEnvironmentChange,
-  performContainerAction
+  performContainerAction,
+  publishContainerPort
 } from './docker'
+import { listLocalDockerImages, transferImageToDevice } from './local-images'
 import { deletePairedDevice, getPairedDeviceById, listPairedDevices } from './paired-devices'
 import { execOverSsh, getSshStatus, testSshConnection } from './ssh'
 import { revokeSshConnections } from './ssh-connections'
@@ -172,6 +174,22 @@ function registerIpcHandlers(): void {
     'docker:container-action',
     (_event, request: ContainerActionRequest): Promise<DockerOperationResult> =>
       performContainerAction(request)
+  )
+  ipcMain.handle(
+    'docker:publish-port',
+    (_event, request: ContainerPortPublishRequest): Promise<ContainerPortPublishResult> =>
+      publishContainerPort(request)
+  )
+  ipcMain.handle(
+    'images:list-local',
+    (): Promise<LocalDockerImageListResult> => listLocalDockerImages()
+  )
+  ipcMain.handle(
+    'images:transfer-to-device',
+    (_event, deviceId: string, image: string): Promise<ImageTransferResult> =>
+      transferImageToDevice(deviceId, image, (progress) => {
+        broadcast('images:transfer-progress', progress)
+      })
   )
   ipcMain.handle(
     'docker:logs',

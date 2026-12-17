@@ -10,6 +10,7 @@ import type {
   ContainerVolume,
   DeviceConnectionStatus,
   DockerEnvironment,
+  LocalDockerImage,
   LocalTunnelInfo,
   PairedDevice
 } from '@shared/types'
@@ -159,6 +160,13 @@ function tunnelKey(containerId: string, hostPort: number): string {
   return `${containerId}:${hostPort}`
 }
 
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
+}
+
 function dockerStatusText(
   environment: DockerEnvironment | undefined,
   connected: boolean
@@ -272,9 +280,10 @@ export function ContainersView(): React.JSX.Element {
   const [tunnels, setTunnels] = useState<Record<string, LocalTunnelInfo>>({})
   const [pendingAction, setPendingAction] = useState<{
     containerId: string
-    action: ContainerAction
+    action: ContainerAction | 'expose'
   } | null>(null)
   const [actionError, setActionError] = useState('')
+  const [actionSuccess, setActionSuccess] = useState('')
   const [tunnelError, setTunnelError] = useState('')
 
   const [image, setImage] = useState('nginx:alpine')
@@ -283,6 +292,17 @@ export function ContainersView(): React.JSX.Element {
   const [memoryMb, setMemoryMb] = useState('')
   const [envText, setEnvText] = useState('')
   const [portsText, setPortsText] = useState('')
+  const [localImagesOpen, setLocalImagesOpen] = useState(false)
+  const [localImages, setLocalImages] = useState<LocalDockerImage[]>([])
+  const [localImagesLoading, setLocalImagesLoading] = useState(false)
+  const [localImagesError, setLocalImagesError] = useState('')
+  const [transferringImage, setTransferringImage] = useState('')
+  const [transferStartedAt, setTransferStartedAt] = useState<number | null>(null)
+  const [transferProgress, setTransferProgress] = useState<{
+    image: string
+    bytesSent: number
+  } | null>(null)
+  const [transferError, setTransferError] = useState('')
   const [volumesText, setVolumesText] = useState('')
   const [restartPolicy, setRestartPolicy] = useState<ContainerRestartPolicy>('unless-stopped')
   const [creating, setCreating] = useState(false)
@@ -377,6 +397,14 @@ export function ContainersView(): React.JSX.Element {
             ...previous,
             [environment.deviceId]: environment
           }))
+        })
+      )
+    }
+    if (typeof api.onImageTransferProgress === 'function') {
+      unsubscribers.push(
+        api.onImageTransferProgress((progress) => {
+          if (cancelled) return
+          setTransferProgress({ image: progress.image, bytesSent: progress.bytesSent })
         })
       )
     }
@@ -488,13 +516,18 @@ export function ContainersView(): React.JSX.Element {
   }, [containers, dockerReady, selectedDeviceId])
 
   useEffect(() => {
-    if (!dialog) return
+    if (!dialog && !localImagesOpen) return
     function onKeyDown(event: KeyboardEvent): void {
-      if (event.key === 'Escape') setDialog(null)
+      if (event.key !== 'Escape') return
+      if (dialog) {
+        setDialog(null)
+      } else if (localImagesOpen && !transferringImage) {
+        setLocalImagesOpen(false)
+      }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [dialog])
+  }, [dialog, localImagesOpen, transferringImage])
 
   function selectDevice(deviceId: string): void {
     if (deviceId === selectedDeviceId) return
@@ -503,6 +536,7 @@ export function ContainersView(): React.JSX.Element {
     setStats({})
     setContainersError('')
     setActionError('')
+    setActionSuccess('')
     setTunnelError('')
     setFormError('')
     setFormSuccess('')
@@ -516,6 +550,76 @@ export function ContainersView(): React.JSX.Element {
       setEnvironments((previous) => ({ ...previous, [next.deviceId]: next }))
     } finally {
       setCheckingDocker(false)
+    }
+  }
+
+  async function loadLocalImages(): Promise<void> {
+    if (!api?.listLocalDockerImages) {
+      setLocalImagesError('Restart Fleet to load local Docker images.')
+      return
+    }
+    setLocalImagesLoading(true)
+    setLocalImagesError('')
+    try {
+      const result = await api.listLocalDockerImages()
+      if (!result.ok) {
+        setLocalImages([])
+        setLocalImagesError(result.error ?? 'Unable to list local Docker images.')
+        return
+      }
+      setLocalImages(result.images)
+    } catch (error) {
+      setLocalImages([])
+      setLocalImagesError(
+        error instanceof Error ? error.message : 'Unable to list local Docker images.'
+      )
+    } finally {
+      setLocalImagesLoading(false)
+    }
+  }
+
+  function openLocalImagesDialog(): void {
+    setLocalImagesOpen(true)
+    setTransferError('')
+    setTransferProgress(null)
+    void loadLocalImages()
+  }
+
+  async function sendLocalImage(localImage: LocalDockerImage): Promise<void> {
+    if (!api?.transferImageToDevice || !selectedDeviceId) {
+      setTransferError('Restart Fleet to load image transfer support.')
+      return
+    }
+    if (transferringImage) return
+    if (!selectedConnected || !dockerReady) {
+      setTransferError('Select a connected device with Docker available first.')
+      return
+    }
+    setTransferringImage(localImage.reference)
+    setTransferStartedAt(Date.now())
+    setTransferProgress(null)
+    setTransferError('')
+    try {
+      const result = await api.transferImageToDevice(selectedDeviceId, localImage.reference)
+      if (!result.ok) {
+        setTransferError(result.error ?? 'Unable to send the image to the device.')
+        return
+      }
+      setImage(localImage.reference)
+      setFormError('')
+      const deviceName = selectedDevice?.name ?? 'the selected device'
+      setFormSuccess(
+        result.alreadyPresent
+          ? `Image “${localImage.reference}” is already on ${deviceName}.`
+          : `Image “${localImage.reference}” was loaded onto ${deviceName}.`
+      )
+      setLocalImagesOpen(false)
+    } catch (error) {
+      setTransferError(error instanceof Error ? error.message : 'Unable to send the image.')
+    } finally {
+      setTransferStartedAt(null)
+      setTransferringImage('')
+      setTransferProgress(null)
     }
   }
 
@@ -610,6 +714,8 @@ export function ContainersView(): React.JSX.Element {
       setPortsText('')
       setVolumesText('')
 
+        result.portMapping ??
+        portsResult.values.find((mapping) => (mapping.protocol ?? 'tcp') === 'tcp')
       const firstPort = portsResult.values[0]
       if (firstPort && result.containerId && api.openTunnel) {
         try {
@@ -647,6 +753,7 @@ export function ContainersView(): React.JSX.Element {
       if (!window.confirm(message)) return
     }
 
+    setActionSuccess('')
     setPendingAction({ containerId: container.id, action })
     setActionError('')
     setTunnelError('')
@@ -710,6 +817,72 @@ export function ContainersView(): React.JSX.Element {
       }))
     } catch (error) {
       setTunnelError(error instanceof Error ? error.message : 'Unable to open the SSH tunnel.')
+    }
+  }
+
+  async function exposeContainer(container: ContainerInfo): Promise<void> {
+    if (!api?.publishContainerPort || !selectedDeviceId) {
+      setActionError('Restart Fleet to load container port publishing.')
+      return
+    }
+    if (pendingAction) return
+    const confirmed = window.confirm(
+      `Expose “${container.name}” on localhost?\n\nFleet will briefly stop and recreate this container to publish its port on the device’s 127.0.0.1 interface. Named volumes, environment variables, and resource limits are preserved.`
+    )
+    if (!confirmed) return
+
+    setPendingAction({ containerId: container.id, action: 'expose' })
+    setActionError('')
+    setActionSuccess('')
+    setTunnelError('')
+    try {
+      const result = await api.publishContainerPort({
+        deviceId: selectedDeviceId,
+        containerId: container.id
+      })
+      if (!result.ok) {
+        setActionError(result.error ?? 'Unable to publish a localhost port for the container.')
+        return
+      }
+
+      const newContainerId = result.containerId ?? container.id
+      setStats((previous) => {
+        const next = { ...previous }
+        delete next[container.id]
+        return next
+      })
+
+      if (result.portMapping && api.openTunnel) {
+        try {
+          const tunnelResult = await api.openTunnel(
+            selectedDeviceId,
+            result.portMapping.hostPort
+          )
+          if (tunnelResult.ok && tunnelResult.tunnel) {
+            setTunnels((previous) => ({
+              ...previous,
+              [tunnelKey(newContainerId, result.portMapping!.hostPort)]: tunnelResult.tunnel!
+            }))
+            setActionSuccess(
+              `“${container.name}” is exposed at ${tunnelResult.tunnel.url}`
+            )
+          } else if (tunnelResult.error) {
+            setTunnelError(tunnelResult.error)
+          }
+        } catch (error) {
+          setTunnelError(
+            error instanceof Error ? error.message : 'Unable to open the SSH tunnel.'
+          )
+        }
+      }
+
+      await loadContainers(selectedDeviceId, true)
+    } catch (error) {
+      setActionError(
+        error instanceof Error ? error.message : 'Unable to publish a localhost port.'
+      )
+    } finally {
+      setPendingAction(null)
     }
   }
 
@@ -935,6 +1108,21 @@ export function ContainersView(): React.JSX.Element {
                   </label>
                 </div>
 
+                <div className="containers-image-actions">
+                  <button
+                    className="containers-btn secondary small"
+                    type="button"
+                    onClick={openLocalImagesDialog}
+                    disabled={creating || !selectedConnected || !dockerReady}
+                  >
+                    Choose image from this computer
+                  </button>
+                  <small>
+                    Build a Docker image locally, pick it here, and Fleet streams it to{' '}
+                    {selectedDevice?.name ?? 'the selected device'} over SSH before running it.
+                  </small>
+                </div>
+
                 <div className="containers-row">
                   <label className="containers-field">
                     <span>CPU limit (optional)</span>
@@ -1069,6 +1257,11 @@ export function ContainersView(): React.JSX.Element {
                   {actionError}
                 </p>
               )}
+              {actionSuccess && (
+                <p className="containers-success" role="status">
+                  {actionSuccess}
+                </p>
+              )}
               {tunnelError && (
                 <p className="containers-error" role="alert">
                   {tunnelError}
@@ -1098,6 +1291,10 @@ export function ContainersView(): React.JSX.Element {
                     const running = container.state === 'running'
                     const containerStats = stats[container.id]
                     const isPending = pendingAction?.containerId === container.id
+                    const isExposing = isPending && pendingAction?.action === 'expose'
+                    const hasTcpMapping = container.portMappings.some(
+                      (mapping) => (mapping.protocol ?? 'tcp') === 'tcp'
+                    )
                     return (
                       <article className="container-card" key={container.id}>
                         <div className="container-card-head">
@@ -1145,10 +1342,13 @@ export function ContainersView(): React.JSX.Element {
                               const key = tunnelKey(container.id, mapping.hostPort)
                               const tunnel = tunnels[key]
                               const label = `${mapping.hostPort} → ${mapping.containerPort}/${mapping.protocol ?? 'tcp'}`
+                              const isTcp = (mapping.protocol ?? 'tcp') === 'tcp'
                               return (
                                 <div className="container-tunnel-row" key={label}>
                                   <span>{label}</span>
-                                  {tunnel ? (
+                                  {!isTcp ? (
+                                    <span className="tunnel-note">UDP cannot use an SSH tunnel</span>
+                                  ) : tunnel ? (
                                     <a
                                       className="tunnel-link"
                                       href={tunnel.url}
@@ -1170,6 +1370,22 @@ export function ContainersView(): React.JSX.Element {
                                 </div>
                               )
                             })}
+                          </div>
+                        )}
+
+                        {!hasTcpMapping && (
+                          <div className="container-tunnels">
+                            <div className="container-tunnel-row">
+                              <span>No published TCP port</span>
+                              <button
+                                className="containers-btn secondary small"
+                                type="button"
+                                onClick={() => void exposeContainer(container)}
+                                disabled={isPending || !selectedConnected}
+                              >
+                                {isExposing ? 'Exposing…' : 'Expose on localhost'}
+                              </button>
+                            </div>
                           </div>
                         )}
 
@@ -1236,6 +1452,123 @@ export function ContainersView(): React.JSX.Element {
             </section>
           </div>
         </>
+      )}
+
+      {localImagesOpen && (
+        <div
+          className="container-modal-overlay"
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && !transferringImage) {
+              setLocalImagesOpen(false)
+            }
+          }}
+        >
+          <div
+            className="container-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Docker images on this computer"
+          >
+            <div className="container-modal-head">
+              <div>
+                <div className="eyebrow">This computer</div>
+                <h2>Send a Docker image to a device</h2>
+                <p className="containers-muted">
+                  Target: {selectedDevice?.name ?? 'No device selected'}
+                  {selectedDevice?.arch ? ` (${selectedDevice.arch})` : ''}. Images load into
+                  the device’s Docker daemon over SSH.
+                </p>
+              </div>
+              <button
+                className="container-modal-close"
+                type="button"
+                onClick={() => setLocalImagesOpen(false)}
+                disabled={Boolean(transferringImage)}
+                aria-label="Close"
+              >
+                ×
+              </button>
+            </div>
+
+            {localImagesError && (
+              <p className="containers-error" role="alert">
+                {localImagesError}
+              </p>
+            )}
+            {transferError && (
+              <p className="containers-error" role="alert">
+                {transferError}
+              </p>
+            )}
+
+            {localImagesLoading ? (
+              <p className="containers-muted">Looking for Docker images on this computer…</p>
+            ) : localImages.length === 0 ? (
+              <p className="containers-muted">
+                No tagged Docker images were found on this computer.
+              </p>
+            ) : (
+              <div className="local-image-list">
+                {localImages.map((localImage) => {
+                  const sending = transferringImage === localImage.reference
+                  const busy = Boolean(transferringImage)
+                  return (
+                    <div
+                      className="local-image-row"
+                      key={`${localImage.repository}:${localImage.tag}:${localImage.id}`}
+                    >
+                      <div className="local-image-info">
+                        <strong>{localImage.reference}</strong>
+                        <span>
+                          {localImage.id ? `ID ${localImage.id.slice(0, 12)}` : 'Unknown ID'}
+                          {localImage.size ? ` · ${localImage.size}` : ''}
+                        </span>
+                      </div>
+                      <button
+                        className="containers-btn primary small"
+                        type="button"
+                        onClick={() => void sendLocalImage(localImage)}
+                        disabled={busy || !selectedConnected || !dockerReady}
+                      >
+                        {sending ? 'Sending…' : 'Send to device'}
+                      </button>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+
+            {transferringImage && (
+              <p className="containers-muted local-image-progress" role="status">
+                Sending {transferringImage} over SSH
+                {transferProgress &&
+                transferProgress.image === transferringImage &&
+                transferProgress.bytesSent > 0
+                  ? ` · ${formatBytes(transferProgress.bytesSent)}${
+                      transferStartedAt
+                        ? ` · ${formatBytes(
+                            transferProgress.bytesSent /
+                              Math.max((Date.now() - transferStartedAt) / 1000, 0.1)
+                          )}/s`
+                        : ''
+                    }`
+                  : '…'}
+              </p>
+            )}
+
+            <div className="container-modal-actions">
+              <button
+                className="containers-btn secondary small"
+                type="button"
+                onClick={() => void loadLocalImages()}
+                disabled={localImagesLoading || Boolean(transferringImage)}
+              >
+                {localImagesLoading ? 'Refreshing…' : 'Refresh images'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {dialog && (

@@ -4,7 +4,7 @@
 
 Fleet is a free, open-source, account-free personal cloud platform for provisioning Docker containers, databases, and object storage on the user's existing computers. The immediate objective is a functional distributed container management platform; user-defined policies and local AI will come after the core functionality.
 
-As of December 17, 2026, Phase 1 device management and Phase 2 remote Docker management are implemented: Fleet keeps persistent SSH sessions, detects Docker/Compose availability with setup guidance, provisions and manages containers through the Docker CLI over SSH, and opens localhost SSH tunnels for loopback-published ports. End-to-end verification against physical devices remains pending.
+As of December 17, 2026, Phase 1 device management and Phase 2 remote Docker management are implemented: Fleet keeps persistent SSH sessions, detects Docker/Compose availability with setup guidance, provisions and manages containers through the Docker CLI over SSH, and opens localhost SSH tunnels for loopback-published ports. New containers without explicit port mappings automatically publish their first exposed TCP port on the remote loopback interface, and existing containers without a published TCP port can be recreated with a loopback-published port from the Containers view. Docker images available to the primary computer’s Docker daemon can be listed and streamed to a connected device over SSH, then run from the Containers view. End-to-end verification against physical devices remains pending.
 
 ## Roadmap overview
 

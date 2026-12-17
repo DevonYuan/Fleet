@@ -9,6 +9,8 @@ import type {
   ContainerListResult,
   ContainerLogsResult,
   ContainerPortMapping,
+  ContainerPortPublishRequest,
+  ContainerPortPublishResult,
   ContainerRestartPolicy,
   ContainerStats,
   ContainerVolume,
@@ -441,6 +443,261 @@ function validateEnv(env: ContainerEnvVar[] | undefined): {
   return { values }
 }
 
+interface InspectPortBinding {
+  HostIp?: string
+  HostPort?: string
+}
+
+interface InspectMount {
+  Type?: string
+  Name?: string
+  Source?: string
+  Destination?: string
+  RW?: boolean
+}
+
+interface InspectContainer {
+  Id?: string
+  Name?: string
+  Config?: {
+    Image?: string
+    Env?: string[] | null
+    Labels?: Record<string, string> | null
+    Cmd?: string[] | null
+    ExposedPorts?: Record<string, unknown> | null
+    WorkingDir?: string
+    User?: string
+  } | null
+  HostConfig?: {
+    RestartPolicy?: { Name?: string } | null
+    NanoCpus?: number
+    Memory?: number
+    PortBindings?: Record<string, InspectPortBinding[] | null> | null
+  } | null
+  Mounts?: InspectMount[] | null
+  NetworkSettings?: {
+    Ports?: Record<string, InspectPortBinding[] | null> | null
+  } | null
+  State?: { Running?: boolean; Status?: string } | null
+}
+
+function parseInspectContainer(json: string | undefined): InspectContainer | null {
+  try {
+    const parsed = JSON.parse(json ?? '[]') as unknown
+    if (!Array.isArray(parsed) || parsed.length === 0) return null
+    const first = parsed[0]
+    if (!first || typeof first !== 'object') return null
+    return first as InspectContainer
+  } catch {
+    return null
+  }
+}
+
+function parsePortKey(key: string): { port: number; protocol: 'tcp' | 'udp' } | null {
+  const slash = key.lastIndexOf('/')
+  const portPart = slash === -1 ? key : key.slice(0, slash)
+  const protocol = slash === -1 ? 'tcp' : key.slice(slash + 1).toLowerCase()
+  if (protocol !== 'tcp' && protocol !== 'udp') return null
+  const port = Number.parseInt(portPart, 10)
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null
+  return { port, protocol }
+}
+
+function collectPublishedPorts(inspected: InspectContainer): ContainerPortMapping[] {
+  const mappings: ContainerPortMapping[] = []
+  const seen = new Set<string>()
+
+  const add = (key: string, binding: InspectPortBinding): void => {
+    const parsed = parsePortKey(key)
+    if (!parsed) return
+    const hostPort = Number.parseInt(binding.HostPort ?? '', 10)
+    if (!Number.isInteger(hostPort) || hostPort < 1 || hostPort > 65535) return
+    const hostIp = binding.HostIp?.trim() || undefined
+    const dedupeKey = `${parsed.protocol}:${hostIp ?? ''}:${hostPort}:${parsed.port}`
+    if (seen.has(dedupeKey)) return
+    seen.add(dedupeKey)
+    const mapping: ContainerPortMapping = {
+      hostPort,
+      containerPort: parsed.port,
+      protocol: parsed.protocol
+    }
+    if (hostIp) mapping.hostIp = hostIp
+    mappings.push(mapping)
+  }
+
+  for (const source of [
+    inspected.NetworkSettings?.Ports,
+    inspected.HostConfig?.PortBindings
+  ]) {
+    if (!source || typeof source !== 'object') continue
+    for (const [key, bindings] of Object.entries(source)) {
+      if (!Array.isArray(bindings)) continue
+      for (const binding of bindings) {
+        if (binding && typeof binding === 'object') add(key, binding)
+      }
+    }
+  }
+  return mappings
+}
+
+function exposedTcpPorts(inspected: InspectContainer): number[] {
+  const exposed = inspected.Config?.ExposedPorts
+  if (!exposed || typeof exposed !== 'object') return []
+  const ports = new Set<number>()
+  for (const key of Object.keys(exposed)) {
+    const parsed = parsePortKey(key)
+    if (parsed?.protocol === 'tcp') ports.add(parsed.port)
+  }
+  return [...ports].sort((a, b) => a - b)
+}
+
+function portSpecFromMapping(mapping: ContainerPortMapping): string {
+  const protocol = mapping.protocol === 'udp' ? 'udp' : 'tcp'
+  const hostIp = mapping.hostIp?.trim()
+  if (!hostIp) {
+    return `${mapping.hostPort}:${mapping.containerPort}/${protocol}`
+  }
+  const normalized = normalizeHostIp(hostIp)
+  const ip = normalized.error ? hostIp : normalized.value
+  if (mapping.hostPort <= 0) {
+    return `${ip}::${mapping.containerPort}/${protocol}`
+  }
+  return `${ip}:${mapping.hostPort}:${mapping.containerPort}/${protocol}`
+}
+
+function buildInspectRunArgs(
+  inspected: InspectContainer,
+  portMappings: ContainerPortMapping[]
+): { args: string[]; error?: undefined } | { args?: undefined; error: string } {
+  const config = inspected.Config
+  const name = (inspected.Name ?? '').replace(/^\//, '')
+  const nameError = validateContainerName(name)
+  if (nameError) return { error: nameError }
+
+  const image = (config?.Image ?? '').trim()
+  const imageError = validateImage(image)
+  if (imageError) return { error: imageError }
+
+  const policyName = inspected.HostConfig?.RestartPolicy?.Name
+  const restartPolicy: ContainerRestartPolicy =
+    policyName && RESTART_POLICIES.includes(policyName as ContainerRestartPolicy)
+      ? (policyName as ContainerRestartPolicy)
+      : 'no'
+
+  const labels = config?.Labels && typeof config.Labels === 'object' ? config.Labels : {}
+  const labelEntries = Object.entries(labels).filter(
+    ([key, value]) =>
+      key.length > 0 &&
+      typeof value === 'string' &&
+      !key.includes('\0') &&
+      !value.includes('\0')
+  )
+  if (!labelEntries.some(([key, value]) => key === 'fleet.managed' && value === 'true')) {
+    labelEntries.push(['fleet.managed', 'true'])
+  }
+
+  const args: string[] = ['run', '-d', '--name', name, '--restart', restartPolicy]
+  for (const [key, value] of labelEntries) args.push('--label', `${key}=${value}`)
+
+  const nanoCpus = inspected.HostConfig?.NanoCpus
+  if (typeof nanoCpus === 'number' && nanoCpus > 0) {
+    args.push('--cpus', String(nanoCpus / 1_000_000_000))
+  }
+  const memory = inspected.HostConfig?.Memory
+  if (typeof memory === 'number' && memory > 0) {
+    args.push('--memory', `${Math.max(1, Math.round(memory / (1024 * 1024)))}m`)
+  }
+
+  for (const envValue of config?.Env ?? []) {
+    if (typeof envValue !== 'string' || !envValue.includes('=') || envValue.includes('\0')) {
+      continue
+    }
+    args.push('-e', envValue)
+  }
+
+  for (const mapping of portMappings) {
+    args.push('-p', portSpecFromMapping(mapping))
+  }
+
+  for (const mount of inspected.Mounts ?? []) {
+    if (!mount || typeof mount !== 'object') continue
+    const destination = typeof mount.Destination === 'string' ? mount.Destination : ''
+    if (!destination.startsWith('/') || destination.includes('\0')) continue
+    let source: string | undefined
+    if (mount.Type === 'volume') {
+      source = typeof mount.Name === 'string' ? mount.Name : undefined
+    } else if (mount.Type === 'bind') {
+      source = typeof mount.Source === 'string' ? mount.Source : undefined
+    }
+    if (!source || source.includes('\0')) continue
+    args.push('-v', `${source}:${destination}${mount.RW === false ? ':ro' : ''}`)
+  }
+
+  const user = config?.User?.trim()
+  if (user) args.push('--user', user)
+  const workdir = config?.WorkingDir?.trim()
+  if (workdir) args.push('--workdir', workdir)
+
+  args.push(image)
+  if (Array.isArray(config?.Cmd)) {
+    for (const part of config.Cmd) {
+      if (typeof part !== 'string' || part.includes('\0')) {
+        return { error: 'The container command contains an unsupported value.' }
+      }
+      args.push(part)
+    }
+  }
+  return { args }
+}
+
+async function detectImageExposedTcpPort(
+  deviceId: string,
+  image: string
+): Promise<number | undefined> {
+  const result = await execDocker(
+    deviceId,
+    ['image', 'inspect', '--format', '{{json .Config.ExposedPorts}}', image],
+    10_000
+  )
+  if (!result.ok) return undefined
+  const line = (result.stdout ?? '').trim()
+  if (!line || line === 'null') return undefined
+  try {
+    const raw = JSON.parse(line) as unknown
+    if (!raw || typeof raw !== 'object') return undefined
+    const ports: number[] = []
+    for (const key of Object.keys(raw as Record<string, unknown>)) {
+      const parsed = parsePortKey(key)
+      if (parsed?.protocol === 'tcp') ports.push(parsed.port)
+    }
+    return ports.sort((a, b) => a - b)[0]
+  } catch {
+    return undefined
+  }
+}
+
+async function resolvePublishedHostPort(
+  deviceId: string,
+  containerId: string,
+  containerPort: number
+): Promise<number | undefined> {
+  const result = await execDocker(
+    deviceId,
+    ['port', containerId, `${containerPort}/tcp`],
+    10_000
+  )
+  if (!result.ok) return undefined
+  for (const line of (result.stdout ?? '').split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    const colon = trimmed.lastIndexOf(':')
+    if (colon === -1) continue
+    const port = Number.parseInt(trimmed.slice(colon + 1), 10)
+    if (Number.isInteger(port) && port >= 1 && port <= 65535) return port
+  }
+  return undefined
+}
+
 export async function createContainer(
   deviceId: string,
   config: ContainerConfig
@@ -487,6 +744,12 @@ export async function createContainer(
       ? config.restartPolicy
       : DEFAULT_RESTART_POLICY
 
+  const explicitPortSpecs = portsResult.specs ?? []
+  let autoContainerPort: number | undefined
+  if (explicitPortSpecs.length === 0) {
+    autoContainerPort = await detectImageExposedTcpPort(deviceId, image)
+  }
+
   const args: string[] = [
     'run',
     '-d',
@@ -501,7 +764,10 @@ export async function createContainer(
   if (cpus !== undefined) args.push('--cpus', String(cpus))
   if (memoryMb !== undefined) args.push('--memory', `${memoryMb}m`)
   for (const envValue of envResult.values) args.push('-e', envValue)
-  for (const portSpec of portsResult.specs ?? []) args.push('-p', portSpec)
+  for (const portSpec of explicitPortSpecs) args.push('-p', portSpec)
+  if (autoContainerPort !== undefined) {
+    args.push('-p', `127.0.0.1::${autoContainerPort}/tcp`)
+  }
   for (const volumeSpec of volumesResult.specs ?? []) args.push('-v', volumeSpec)
 
   args.push(image)
@@ -525,7 +791,199 @@ export async function createContainer(
       .map((line) => line.trim())
       .filter(Boolean)
       .pop() ?? undefined
-  return { ok: true, containerId, output: result.stdout }
+
+  let portMapping: ContainerPortMapping | undefined
+  if (autoContainerPort !== undefined && containerId) {
+    const resolved = await resolvePublishedHostPort(deviceId, containerId, autoContainerPort)
+    if (resolved !== undefined) {
+      portMapping = {
+        hostIp: '127.0.0.1',
+        hostPort: resolved,
+        containerPort: autoContainerPort,
+        protocol: 'tcp'
+      }
+    }
+  }
+
+  return { ok: true, containerId, output: result.stdout, portMapping }
+}
+
+/**
+ * Recreates an existing container with an additional loopback-published TCP
+ * port while preserving its image, environment, volumes, labels, resource
+ * limits and restart policy. Used to make existing containers reachable
+ * through a Fleet localhost tunnel.
+ */
+export async function publishContainerPort(
+  request: ContainerPortPublishRequest
+): Promise<ContainerPortPublishResult> {
+  const idError = validateContainerId(request.containerId)
+  if (idError) return { ok: false, error: idError }
+
+  if (
+    request.hostPort !== undefined &&
+    (!Number.isInteger(request.hostPort) || request.hostPort < 1 || request.hostPort > 65535)
+  ) {
+    return { ok: false, error: 'Host port must be between 1 and 65535.' }
+  }
+  if (
+    request.containerPort !== undefined &&
+    (!Number.isInteger(request.containerPort) ||
+      request.containerPort < 1 ||
+      request.containerPort > 65535)
+  ) {
+    return { ok: false, error: 'Container port must be between 1 and 65535.' }
+  }
+
+  const inspectResult = await execDocker(
+    request.deviceId,
+    ['inspect', request.containerId],
+    15_000
+  )
+  if (!inspectResult.ok) {
+    return { ok: false, error: commandError(inspectResult) }
+  }
+  const inspected = parseInspectContainer(inspectResult.stdout)
+  if (!inspected?.Config?.Image) {
+    return { ok: false, error: 'Unable to inspect the container.' }
+  }
+
+  const existingMappings = collectPublishedPorts(inspected)
+  const hasTcpMapping = existingMappings.some(
+    (mapping) => (mapping.protocol ?? 'tcp') === 'tcp'
+  )
+  if (hasTcpMapping && request.containerPort === undefined) {
+    return { ok: false, error: 'This container already has a published TCP port.' }
+  }
+
+  const exposedTcp = exposedTcpPorts(inspected)
+  let containerPort = request.containerPort
+  if (containerPort === undefined) {
+    containerPort = exposedTcp.find(
+      (port) =>
+        !existingMappings.some(
+          (mapping) =>
+            mapping.containerPort === port && (mapping.protocol ?? 'tcp') === 'tcp'
+        )
+    )
+    if (containerPort === undefined) {
+      if (exposedTcp.length > 0) {
+        return { ok: false, error: 'All exposed TCP ports are already published.' }
+      }
+      return {
+        ok: false,
+        error:
+          'The image does not declare an exposed TCP port. Create a new container with an explicit port mapping instead.'
+      }
+    }
+  } else if (
+    existingMappings.some(
+      (mapping) =>
+        mapping.containerPort === containerPort &&
+        (mapping.protocol ?? 'tcp') === 'tcp' &&
+        request.hostPort === undefined
+    )
+  ) {
+    return { ok: false, error: `Container port ${containerPort}/tcp is already published.` }
+  }
+
+  const hostPort = request.hostPort ?? 0
+  if (
+    hostPort > 0 &&
+    existingMappings.some(
+      (mapping) =>
+        (mapping.protocol ?? 'tcp') === 'tcp' && mapping.hostPort === hostPort
+    )
+  ) {
+    return { ok: false, error: `Host port ${hostPort} is already published for this container.` }
+  }
+
+  const nextMappings = [
+    ...existingMappings,
+    {
+      hostIp: '127.0.0.1',
+      hostPort,
+      containerPort,
+      protocol: 'tcp' as const
+    }
+  ]
+
+  const newArgsResult = buildInspectRunArgs(inspected, nextMappings)
+  if (newArgsResult.error || !newArgsResult.args) {
+    return {
+      ok: false,
+      error: newArgsResult.error ?? 'Unable to build the container configuration.'
+    }
+  }
+  const oldArgsResult = buildInspectRunArgs(inspected, existingMappings)
+  const oldArgs = oldArgsResult.args
+
+  const wasRunning =
+    inspected.State?.Running === true || inspected.State?.Status === 'running'
+  if (wasRunning) {
+    const stopResult = await execDocker(
+      request.deviceId,
+      ['stop', '-t', '10', request.containerId],
+      25_000
+    )
+    if (!stopResult.ok) {
+      return { ok: false, error: commandError(stopResult) }
+    }
+  }
+
+  const removeResult = await execDocker(request.deviceId, ['rm', request.containerId], 15_000)
+  if (!removeResult.ok) {
+    if (wasRunning) {
+      await execDocker(request.deviceId, ['start', request.containerId], 20_000)
+    }
+    return { ok: false, error: commandError(removeResult) }
+  }
+
+  const runResult = await execDocker(request.deviceId, newArgsResult.args, 120_000)
+  if (!runResult.ok) {
+    const failure = commandError(runResult)
+    let rollbackNote = ''
+    if (oldArgs) {
+      const rollback = await execDocker(request.deviceId, oldArgs, 120_000)
+      rollbackNote = rollback.ok
+        ? ' The original container configuration was restored without a published port.'
+        : ` The original container could not be restored automatically: ${commandError(rollback)}`
+    }
+    return { ok: false, error: `${failure}${rollbackNote}` }
+  }
+
+  const containerId =
+    (runResult.stdout ?? '')
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .pop() ?? undefined
+
+  let resolvedHostPort: number | undefined
+  if (hostPort > 0) {
+    resolvedHostPort = hostPort
+  } else if (containerId) {
+    resolvedHostPort = await resolvePublishedHostPort(
+      request.deviceId,
+      containerId,
+      containerPort
+    )
+  }
+
+  if (!resolvedHostPort) {
+    return { ok: true, containerId }
+  }
+
+  return {
+    ok: true,
+    containerId,
+    portMapping: {
+      hostIp: '127.0.0.1',
+      hostPort: resolvedHostPort,
+      containerPort,
+      protocol: 'tcp'
+    }
+  }
 }
 
 function validateContainerId(containerId: string): string | null {

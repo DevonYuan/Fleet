@@ -21,7 +21,7 @@ import { trackSshConnection } from './ssh-connections'
 
 const CONNECT_TIMEOUT_MS = 10_000
 const KEEPALIVE_INTERVAL_MS = 10_000
-const KEEPALIVE_COUNT_MAX = 3
+const KEEPALIVE_COUNT_MAX = 5
 const INFO_REFRESH_INTERVAL_MS = 30_000
 const INFO_REFRESH_TIMEOUT_MS = 15_000
 const DEFAULT_EXEC_TIMEOUT_MS = 30_000

@@ -6,13 +6,18 @@ import type {
   ContainerInspectResult,
   ContainerListResult,
   ContainerLogsResult,
+  ContainerPortPublishRequest,
+  ContainerPortPublishResult,
   ContainerStats,
   DeviceConnectionStatus,
   DeviceExecOptions,
   DeviceSnapshot,
   DockerEnvironment,
   DockerOperationResult,
+  ImageTransferProgress,
+  ImageTransferResult,
   LocalDeviceInfo,
+  LocalDockerImageListResult,
   LocalTunnelInfo,
   PairedDevice,
   PairedDeviceRemovalResult,
@@ -94,6 +99,26 @@ const fleet = {
     ipcRenderer.invoke('docker:create-container', deviceId, config),
   containerAction: (request: ContainerActionRequest): Promise<DockerOperationResult> =>
     ipcRenderer.invoke('docker:container-action', request),
+  publishContainerPort: (
+    request: ContainerPortPublishRequest
+  ): Promise<ContainerPortPublishResult> =>
+    ipcRenderer.invoke('docker:publish-port', request),
+  listLocalDockerImages: (): Promise<LocalDockerImageListResult> =>
+    ipcRenderer.invoke('images:list-local'),
+  transferImageToDevice: (
+    deviceId: string,
+    image: string
+  ): Promise<ImageTransferResult> =>
+    ipcRenderer.invoke('images:transfer-to-device', deviceId, image),
+  onImageTransferProgress: (
+    callback: (progress: ImageTransferProgress) => void
+  ): (() => void) => {
+    const listener = (_event: IpcRendererEvent, progress: ImageTransferProgress): void => {
+      callback(progress)
+    }
+    ipcRenderer.on('images:transfer-progress', listener)
+    return () => ipcRenderer.removeListener('images:transfer-progress', listener)
+  },
   getContainerLogs: (
     deviceId: string,
     containerId: string,

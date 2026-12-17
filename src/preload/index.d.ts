@@ -5,13 +5,18 @@ import type {
   ContainerInspectResult,
   ContainerListResult,
   ContainerLogsResult,
+  ContainerPortPublishRequest,
+  ContainerPortPublishResult,
   ContainerStats,
   DeviceConnectionStatus,
   DeviceExecOptions,
   DeviceSnapshot,
   DockerEnvironment,
   DockerOperationResult,
+  ImageTransferProgress,
+  ImageTransferResult,
   LocalDeviceInfo,
+  LocalDockerImageListResult,
   LocalTunnelInfo,
   PairedDevice,
   PairedDeviceRemovalResult,
@@ -53,6 +58,17 @@ declare global {
         config: ContainerConfig
       ) => Promise<DockerOperationResult>
       containerAction: (request: ContainerActionRequest) => Promise<DockerOperationResult>
+      publishContainerPort: (
+        request: ContainerPortPublishRequest
+      ) => Promise<ContainerPortPublishResult>
+      listLocalDockerImages: () => Promise<LocalDockerImageListResult>
+      transferImageToDevice: (
+        deviceId: string,
+        image: string
+      ) => Promise<ImageTransferResult>
+      onImageTransferProgress: (
+        callback: (progress: ImageTransferProgress) => void
+      ) => () => void
       getContainerLogs: (
         deviceId: string,
         containerId: string,
