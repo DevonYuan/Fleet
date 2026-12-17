@@ -11,6 +11,7 @@ import type {
 } from '../shared/types'
 import { mdnsLookupAddresses, mdnsLookupHostname } from './mdns'
 import { findPairedByHost, savePairedDevice } from './paired-devices'
+import { parseRemoteInfo, REMOTE_INFO_COMMAND } from './remote-info'
 import { execOverSshWithHostKey, friendlySshError, probeHostKey } from './ssh'
 
 const SSH_PORT = 22
@@ -19,15 +20,6 @@ const REVERSE_TIMEOUT_MS = 1200
 const SCAN_CONNECT_TIMEOUT_MS = 550
 const SCAN_CONCURRENCY = 64
 const MAX_SCAN_ADDRESSES = 512
-
-const REMOTE_INFO_COMMAND = [
-  `printf 'hostname=%s\\n' "$(hostname 2>/dev/null || uname -n 2>/dev/null)"`,
-  `printf 'kernel=%s\\n' "$(uname -s 2>/dev/null)"`,
-  `printf 'arch=%s\\n' "$(uname -m 2>/dev/null)"`,
-  `printf 'cores=%s\\n' "$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 0)"`,
-  `if [ -r /proc/meminfo ]; then printf 'memkb=%s\\n' "$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)"; elif command -v sysctl >/dev/null 2>&1; then printf 'membytes=%s\\n' "$(sysctl -n hw.memsize 2>/dev/null || echo 0)"; fi`,
-  `printf 'diskkb=%s\\n' "$(df -kP "$HOME" 2>/dev/null | awk 'NR==2 {print $4}' | tr -dc '0-9')"`
-].join('; ')
 
 type ProgressCallback = (progress: SshPairProgress) => void
 
@@ -326,61 +318,6 @@ export async function resolveSshHost(
   }
 }
 
-function round1(value: number): number {
-  return Math.round(value * 10) / 10
-}
-
-function parseRemoteInfo(stdout: string | undefined): {
-  hostname?: string
-  name?: string
-  os?: string
-  platform?: string
-  arch?: string
-  cores?: number
-  totalMemGb?: number
-  freeDiskGb?: number
-} {
-  const values: Record<string, string> = {}
-  for (const line of (stdout ?? '').split(/\r?\n/)) {
-    const index = line.indexOf('=')
-    if (index > 0) {
-      values[line.slice(0, index).trim()] = line.slice(index + 1).trim()
-    }
-  }
-
-  const kernel = values.kernel || undefined
-  const hostname = values.hostname || undefined
-  const coresValue = Number.parseInt(values.cores ?? '', 10)
-  const memkb = Number.parseFloat(values.memkb ?? '')
-  const membytes = Number.parseFloat(values.membytes ?? '')
-  const diskkb = Number.parseFloat(values.diskkb ?? '')
-
-  const totalMemGb = Number.isFinite(memkb) && memkb > 0
-    ? round1((memkb * 1024) / 1e9)
-    : Number.isFinite(membytes) && membytes > 0
-      ? round1(membytes / 1e9)
-      : undefined
-
-  const freeDiskGb = Number.isFinite(diskkb) && diskkb >= 0
-    ? round1((diskkb * 1024) / 1e9)
-    : undefined
-
-  const platform =
-    kernel === 'Darwin' ? 'darwin' : kernel === 'Linux' ? 'linux' : kernel?.toLowerCase()
-  const osLabel = kernel === 'Darwin' ? 'macOS' : kernel === 'Linux' ? 'Linux' : kernel
-
-  return {
-    hostname,
-    name: hostname ? hostname.split('.')[0] || hostname : undefined,
-    os: osLabel,
-    platform,
-    arch: values.arch || undefined,
-    cores: Number.isFinite(coresValue) && coresValue > 0 ? coresValue : undefined,
-    totalMemGb,
-    freeDiskGb
-  }
-}
-
 export async function pairSshDevice(
   request: SshPairRequest,
   progress: ProgressCallback = () => {}
@@ -466,12 +403,7 @@ export async function pairSshDevice(
       username,
       fingerprint,
       keyType: probe.keyType,
-      os: info.os,
-      platform: info.platform,
-      arch: info.arch,
-      cores: info.cores,
-      totalMemGb: info.totalMemGb,
-      freeDiskGb: info.freeDiskGb
+      ...info
     },
     {
       password: hasPassword ? request.password : undefined,

@@ -2,7 +2,7 @@ import { app, safeStorage } from 'electron'
 import { randomUUID } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import { dirname, join } from 'node:path'
-import type { PairedDevice } from '../shared/types'
+import type { PairedDevice, RemoteSystemInfo } from '../shared/types'
 
 export interface StoredCredential {
   password?: string
@@ -10,7 +10,7 @@ export interface StoredCredential {
   passphrase?: string
 }
 
-export interface PairedDeviceInput {
+export interface PairedDeviceInput extends RemoteSystemInfo {
   name: string
   hostname: string
   address: string
@@ -18,12 +18,6 @@ export interface PairedDeviceInput {
   username: string
   fingerprint: string
   keyType?: string
-  os?: string
-  platform?: string
-  arch?: string
-  cores?: number
-  totalMemGb?: number
-  freeDiskGb?: number
 }
 
 interface StoredPairedDevice extends PairedDevice {
@@ -65,6 +59,19 @@ async function writeStore(store: StoreFile): Promise<void> {
   }
 }
 
+// Serialize read-modify-write cycles so concurrent device updates cannot drop
+// each other's changes.
+let storeQueue: Promise<void> = Promise.resolve()
+
+function withStoreLock<T>(operation: () => Promise<T>): Promise<T> {
+  const run = storeQueue.then(operation, operation)
+  storeQueue = run.then(
+    () => undefined,
+    () => undefined
+  )
+  return run
+}
+
 function toPublicDevice(stored: StoredPairedDevice): PairedDevice {
   const { encryptedCredential: _encryptedCredential, ...device } = stored
   return device
@@ -82,76 +89,144 @@ function encryptCredential(credential: StoredCredential | null): string | undefi
   }
 }
 
-export async function listPairedDevices(): Promise<PairedDevice[]> {
-  const store = await readStore()
-  return store.devices.map(toPublicDevice)
+export function listPairedDevices(): Promise<PairedDevice[]> {
+  return withStoreLock(async () => {
+    const store = await readStore()
+    return store.devices.map(toPublicDevice)
+  })
 }
 
-export async function findPairedByHost(
+export function findPairedByHost(
   address: string,
   port: number
 ): Promise<{ id: string; fingerprint: string } | null> {
-  const store = await readStore()
-  const existing = store.devices.find(
-    (device) => device.address === address && device.port === port
-  )
-  return existing ? { id: existing.id, fingerprint: existing.fingerprint } : null
+  return withStoreLock(async () => {
+    const store = await readStore()
+    const existing = store.devices.find(
+      (device) => device.address === address && device.port === port
+    )
+    return existing ? { id: existing.id, fingerprint: existing.fingerprint } : null
+  })
 }
 
-export async function getPairedDeviceById(id: string): Promise<PairedDevice | null> {
-  const store = await readStore()
-  const existing = store.devices.find((device) => device.id === id)
-  return existing ? toPublicDevice(existing) : null
+export function getPairedDeviceById(id: string): Promise<PairedDevice | null> {
+  return withStoreLock(async () => {
+    const store = await readStore()
+    const existing = store.devices.find((device) => device.id === id)
+    return existing ? toPublicDevice(existing) : null
+  })
 }
 
-export async function deletePairedDevice(id: string): Promise<boolean> {
-  const store = await readStore()
-  const nextDevices = store.devices.filter((device) => device.id !== id)
-  if (nextDevices.length === store.devices.length) return false
-  store.devices = nextDevices
-  await writeStore(store)
-  return true
+export function getPairedCredential(id: string): Promise<StoredCredential | null> {
+  return withStoreLock(async () => {
+    const store = await readStore()
+    const existing = store.devices.find((device) => device.id === id)
+    if (!existing?.encryptedCredential) return null
+    try {
+      if (!safeStorage.isEncryptionAvailable()) return null
+      const raw = safeStorage.decryptString(Buffer.from(existing.encryptedCredential, 'base64'))
+      const parsed = JSON.parse(raw) as StoredCredential
+      const hasSecret = Boolean(parsed.password || parsed.privateKey)
+      return hasSecret ? parsed : null
+    } catch {
+      return null
+    }
+  })
 }
 
-export async function savePairedDevice(
+export function updatePairedDeviceInfo(
+  id: string,
+  info: RemoteSystemInfo,
+  timestamps: { lastSeenAt?: string; lastConnectedAt?: string } = {}
+): Promise<PairedDevice | null> {
+  return withStoreLock(async () => {
+    const store = await readStore()
+    const index = store.devices.findIndex((device) => device.id === id)
+    if (index === -1) return null
+
+    const existing = store.devices[index]
+    const updated: StoredPairedDevice = {
+      ...existing,
+      hostname: info.hostname ?? existing.hostname,
+      name: info.name ?? existing.name,
+      os: info.os ?? existing.os,
+      platform: info.platform ?? existing.platform,
+      osVersion: info.osVersion ?? existing.osVersion,
+      arch: info.arch ?? existing.arch,
+      cores: info.cores ?? existing.cores,
+      cpuModel: info.cpuModel ?? existing.cpuModel,
+      totalMemGb: info.totalMemGb ?? existing.totalMemGb,
+      freeMemGb: info.freeMemGb ?? existing.freeMemGb,
+      totalDiskGb: info.totalDiskGb ?? existing.totalDiskGb,
+      freeDiskGb: info.freeDiskGb ?? existing.freeDiskGb,
+      lastSeenAt: timestamps.lastSeenAt ?? new Date().toISOString(),
+      lastConnectedAt: timestamps.lastConnectedAt ?? existing.lastConnectedAt
+    }
+
+    store.devices[index] = updated
+    await writeStore(store)
+    return toPublicDevice(updated)
+  })
+}
+
+export function deletePairedDevice(id: string): Promise<boolean> {
+  return withStoreLock(async () => {
+    const store = await readStore()
+    const nextDevices = store.devices.filter((device) => device.id !== id)
+    if (nextDevices.length === store.devices.length) return false
+    store.devices = nextDevices
+    await writeStore(store)
+    return true
+  })
+}
+
+export function savePairedDevice(
   input: PairedDeviceInput,
   credential: StoredCredential | null
 ): Promise<PairedDevice> {
-  const store = await readStore()
-  const existing = store.devices.find(
-    (device) =>
-      (device.address === input.address && device.port === input.port) ||
-      (device.hostname === input.hostname && device.port === input.port)
-  )
+  return withStoreLock(async () => {
+    const store = await readStore()
+    const existing = store.devices.find(
+      (device) =>
+        (device.address === input.address && device.port === input.port) ||
+        (device.hostname === input.hostname && device.port === input.port)
+    )
 
-  const encryptedCredential =
-    encryptCredential(credential) ?? existing?.encryptedCredential
+    const encryptedCredential =
+      encryptCredential(credential) ?? existing?.encryptedCredential
 
-  const device: StoredPairedDevice = {
-    id: existing?.id ?? randomUUID(),
-    name: input.name,
-    hostname: input.hostname,
-    address: input.address,
-    port: input.port,
-    username: input.username,
-    fingerprint: input.fingerprint,
-    keyType: input.keyType,
-    os: input.os,
-    platform: input.platform,
-    arch: input.arch,
-    cores: input.cores,
-    totalMemGb: input.totalMemGb,
-    freeDiskGb: input.freeDiskGb,
-    pairedAt: existing?.pairedAt ?? new Date().toISOString(),
-    credentialSaved: Boolean(encryptedCredential),
-    encryptedCredential
-  }
+    const device: StoredPairedDevice = {
+      id: existing?.id ?? randomUUID(),
+      name: input.name,
+      hostname: input.hostname,
+      address: input.address,
+      port: input.port,
+      username: input.username,
+      fingerprint: input.fingerprint,
+      keyType: input.keyType,
+      os: input.os,
+      platform: input.platform,
+      osVersion: input.osVersion,
+      arch: input.arch,
+      cores: input.cores,
+      cpuModel: input.cpuModel,
+      totalMemGb: input.totalMemGb,
+      freeMemGb: input.freeMemGb,
+      totalDiskGb: input.totalDiskGb,
+      freeDiskGb: input.freeDiskGb,
+      pairedAt: existing?.pairedAt ?? new Date().toISOString(),
+      credentialSaved: Boolean(encryptedCredential),
+      lastSeenAt: existing?.lastSeenAt,
+      lastConnectedAt: existing?.lastConnectedAt,
+      encryptedCredential
+    }
 
-  store.devices = [
-    ...store.devices.filter((item) => item.id !== device.id),
-    device
-  ]
-  await writeStore(store)
+    store.devices = [
+      ...store.devices.filter((item) => item.id !== device.id),
+      device
+    ]
+    await writeStore(store)
 
-  return toPublicDevice(device)
+    return toPublicDevice(device)
+  })
 }

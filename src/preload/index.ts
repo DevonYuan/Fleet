@@ -1,6 +1,9 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
 import type {
   AppInfo,
+  DeviceConnectionStatus,
+  DeviceExecOptions,
+  DeviceSnapshot,
   LocalDeviceInfo,
   PairedDevice,
   PairedDeviceRemovalResult,
@@ -39,6 +42,32 @@ const fleet = {
   pairSshDevice: (request: SshPairRequest): Promise<SshPairResult> =>
     ipcRenderer.invoke('ssh:pair-device', request),
   getPairedDevices: (): Promise<PairedDevice[]> => ipcRenderer.invoke('ssh:paired-devices'),
+  getDeviceSnapshots: (): Promise<DeviceSnapshot[]> => ipcRenderer.invoke('devices:snapshots'),
+  getDeviceStatuses: (): Promise<DeviceConnectionStatus[]> =>
+    ipcRenderer.invoke('devices:statuses'),
+  reconnectDevice: (deviceId: string): Promise<DeviceConnectionStatus> =>
+    ipcRenderer.invoke('devices:reconnect', deviceId),
+  execOnDevice: (
+    deviceId: string,
+    command: string,
+    options?: DeviceExecOptions
+  ): Promise<SshExecResult> => ipcRenderer.invoke('devices:exec', { deviceId, command, options }),
+  onDeviceStatusChange: (
+    callback: (status: DeviceConnectionStatus) => void
+  ): (() => void) => {
+    const listener = (_event: IpcRendererEvent, status: DeviceConnectionStatus): void => {
+      callback(status)
+    }
+    ipcRenderer.on('devices:status-changed', listener)
+    return () => ipcRenderer.removeListener('devices:status-changed', listener)
+  },
+  onDeviceUpdated: (callback: (device: PairedDevice) => void): (() => void) => {
+    const listener = (_event: IpcRendererEvent, device: PairedDevice): void => {
+      callback(device)
+    }
+    ipcRenderer.on('devices:updated', listener)
+    return () => ipcRenderer.removeListener('devices:updated', listener)
+  },
   removePairedDevice: (id: string): Promise<PairedDeviceRemovalResult> =>
     ipcRenderer.invoke('ssh:remove-paired-device', id),
   onSshPairProgress: (callback: (progress: SshPairProgress) => void): (() => void) => {

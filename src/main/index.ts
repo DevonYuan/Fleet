@@ -1,8 +1,20 @@
 import { app, BrowserWindow, ipcMain, shell, type WebContents } from 'electron'
 import { join } from 'node:path'
-import type { AppInfo, LocalDeviceInfo, PairedDevice, PairedDeviceRemovalResult, SshConnectionOptions, SshDiscoveryResult, SshExecResult, SshPairProgress, SshPairRequest, SshPairResult, SshServerStatus, SshServerToggleResult, SshStatus, SshTestResult } from '../shared/types'
+import type { AppInfo, DeviceConnectionStatus, DeviceExecRequest, DeviceSnapshot, LocalDeviceInfo, PairedDevice, PairedDeviceRemovalResult, SshConnectionOptions, SshDiscoveryResult, SshExecResult, SshPairProgress, SshPairRequest, SshPairResult, SshServerStatus, SshServerToggleResult, SshStatus, SshTestResult } from '../shared/types'
 import { getLocalDeviceInfo } from './local-device'
 import { pairSshDevice, resolveSshHost } from './device-discovery'
+import {
+  connectDevice,
+  disconnectDevice,
+  execOnDeviceRequest,
+  getDeviceSnapshots,
+  getDeviceStatuses,
+  onDeviceStatusChange,
+  onDeviceUpdated,
+  reconnectDevice,
+  startDeviceConnections,
+  stopDeviceConnections
+} from './device-connections'
 import { deletePairedDevice, getPairedDeviceById, listPairedDevices } from './paired-devices'
 import { execOverSsh, getSshStatus, testSshConnection } from './ssh'
 import { revokeSshConnections } from './ssh-connections'
@@ -11,6 +23,14 @@ import { getSshServerStatus, setSshServerEnabled, watchSshServerStatus } from '.
 function sendPairProgress(sender: WebContents, progress: SshPairProgress): void {
   if (!sender.isDestroyed()) {
     sender.send('ssh:pair-progress', progress)
+  }
+}
+
+function broadcast(channel: string, payload: unknown): void {
+  for (const window of BrowserWindow.getAllWindows()) {
+    if (!window.isDestroyed()) {
+      window.webContents.send(channel, payload)
+    }
   }
 }
 
@@ -88,10 +108,27 @@ function registerIpcHandlers(): void {
   )
   ipcMain.handle(
     'ssh:pair-device',
-    (event, request: SshPairRequest): Promise<SshPairResult> =>
-      pairSshDevice(request, (progress) => sendPairProgress(event.sender, progress))
+    async (event, request: SshPairRequest): Promise<SshPairResult> => {
+      const result = await pairSshDevice(request, (progress) =>
+        sendPairProgress(event.sender, progress)
+      )
+      if (result.status === 'paired') {
+        void connectDevice(result.device.id)
+      }
+      return result
+    }
   )
   ipcMain.handle('ssh:paired-devices', (): Promise<PairedDevice[]> => listPairedDevices())
+  ipcMain.handle('devices:snapshots', (): Promise<DeviceSnapshot[]> => getDeviceSnapshots())
+  ipcMain.handle('devices:statuses', (): DeviceConnectionStatus[] => getDeviceStatuses())
+  ipcMain.handle(
+    'devices:reconnect',
+    (_event, deviceId: string): Promise<DeviceConnectionStatus> => reconnectDevice(deviceId)
+  )
+  ipcMain.handle(
+    'devices:exec',
+    (_event, request: DeviceExecRequest): Promise<SshExecResult> => execOnDeviceRequest(request)
+  )
   ipcMain.handle(
     'ssh:remove-paired-device',
     async (_event, id: string): Promise<PairedDeviceRemovalResult> => {
@@ -101,7 +138,9 @@ function registerIpcHandlers(): void {
           return { ok: false, revokedConnections: 0, error: 'The device is no longer paired.' }
         }
 
-        // Revoke any active SSH session before forgetting the device and its credentials.
+        // Stop reconnecting first, then revoke any other active SSH session before
+        // forgetting the device and its credentials.
+        disconnectDevice(device.id)
         const revokedConnections = revokeSshConnections({
           deviceId: device.id,
           host: device.address,
@@ -128,18 +167,29 @@ function registerIpcHandlers(): void {
 }
 
 let stopSshWatch: (() => void) | null = null
+let stopDeviceListeners: (() => void) | null = null
 
 app.whenReady().then(() => {
   registerIpcHandlers()
   createWindow()
 
   stopSshWatch = watchSshServerStatus((status) => {
-    for (const window of BrowserWindow.getAllWindows()) {
-      if (!window.isDestroyed()) {
-        window.webContents.send('ssh:server-status-changed', status)
-      }
-    }
+    broadcast('ssh:server-status-changed', status)
   })
+
+  const stopStatusListener = onDeviceStatusChange((status) => {
+    broadcast('devices:status-changed', status)
+  })
+  const stopUpdatedListener = onDeviceUpdated((device) => {
+    broadcast('devices:updated', device)
+  })
+  stopDeviceListeners = () => {
+    stopStatusListener()
+    stopUpdatedListener()
+  }
+
+  // Reconnect to previously paired devices without requiring manual pairing.
+  void startDeviceConnections()
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
@@ -151,6 +201,9 @@ app.whenReady().then(() => {
 app.on('before-quit', () => {
   stopSshWatch?.()
   stopSshWatch = null
+  stopDeviceListeners?.()
+  stopDeviceListeners = null
+  stopDeviceConnections()
 })
 
 app.on('window-all-closed', () => {

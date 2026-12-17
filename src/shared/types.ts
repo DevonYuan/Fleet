@@ -57,9 +57,26 @@ export interface SshExecResult extends SshTestResult {
   stdout?: string
   stderr?: string
   code?: number | null
+  timedOut?: boolean
+  durationMs?: number
 }
 
-export interface PairedDevice {
+export interface RemoteSystemInfo {
+  hostname?: string
+  name?: string
+  os?: string
+  platform?: string
+  osVersion?: string
+  arch?: string
+  cores?: number
+  cpuModel?: string
+  totalMemGb?: number
+  freeMemGb?: number
+  totalDiskGb?: number
+  freeDiskGb?: number
+}
+
+export interface PairedDevice extends RemoteSystemInfo {
   id: string
   name: string
   hostname: string
@@ -68,14 +85,43 @@ export interface PairedDevice {
   username: string
   fingerprint: string
   keyType?: string
-  os?: string
-  platform?: string
-  arch?: string
-  cores?: number
-  totalMemGb?: number
-  freeDiskGb?: number
   pairedAt: string
   credentialSaved: boolean
+  lastSeenAt?: string
+  lastConnectedAt?: string
+}
+
+export type DeviceConnectionState =
+  | 'connecting'
+  | 'connected'
+  | 'offline'
+  | 'auth-failed'
+  | 'error'
+
+export interface DeviceConnectionStatus {
+  deviceId: string
+  state: DeviceConnectionState
+  since: string
+  lastConnectedAt?: string
+  retryAt?: string
+  attempt: number
+  error?: string
+}
+
+export interface DeviceSnapshot {
+  device: PairedDevice
+  status: DeviceConnectionStatus
+}
+
+export interface DeviceExecOptions {
+  timeoutMs?: number
+  cwd?: string
+}
+
+export interface DeviceExecRequest {
+  deviceId: string
+  command: string
+  options?: DeviceExecOptions
 }
 
 export interface DiscoveredSshHost {

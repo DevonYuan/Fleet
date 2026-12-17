@@ -126,6 +126,67 @@
   background: var(--accent-strong);
 }
 
+.paired-dot.offline {
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--muted);
+}
+
+.paired-dot.auth-failed,
+.paired-dot.error {
+  background: #c0392b;
+}
+
+.paired-dot.connecting {
+  animation: device-pulse 1.2s ease-in-out infinite;
+}
+
+.paired-state {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.paired-state.connected {
+  color: var(--accent-strong);
+}
+
+.paired-state.auth-failed,
+.paired-state.error {
+  color: #c0392b;
+}
+
+.paired-offline {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.paired-reconnect {
+  flex-shrink: 0;
+  padding: 3px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--fg);
+  font: 600 10px 'JetBrains Mono', ui-monospace, Menlo, monospace;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.paired-reconnect:hover {
+  border-color: var(--accent-strong);
+  background: var(--hover);
+}
+
+.paired-reconnect:focus-visible {
+  outline: 2px solid var(--fg);
+  outline-offset: 2px;
+}
+
 .paired-remove {
   flex-shrink: 0;
   padding: 3px 8px;

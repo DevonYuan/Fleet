@@ -1,0 +1,284 @@
+# Fleet — Implementation Roadmap
+
+## Scope and current progress
+
+Fleet is a free, open-source, account-free personal cloud platform for provisioning Docker containers, databases, and object storage on the user's existing computers. The immediate objective is a functional distributed container management platform; user-defined policies and local AI will come after the core functionality.
+
+As of December 17, 2026, Phase 1 device management is implemented: paired devices are persisted with encrypted credentials, Fleet reconnects automatically, detects offline/auth failures, refreshes system information, and executes remote commands over persistent SSH sessions. End-to-end verification against physical devices remains pending.
+
+## Roadmap overview
+
+| Phase | Milestone | Status |
+| --- | --- | --- |
+| 1 | Device management and SSH | Implemented; verification pending |
+| 2 | Remote Docker management | Next |
+| 3 | Single-host container networking | Planned |
+| 4 | Cross-device container networking | Planned |
+| 5 | Workload orchestration | Planned |
+| 6 | Managed databases and object storage | Planned |
+| 7 | Custom policies and local AI | Deferred |
+
+## Phase 1 — Finalize device management
+
+- [x] Establish SSH connections between devices.
+- [x] Persist paired devices (hostname, last known IP, username, port, and verified host key).
+- [x] Automatically reconnect to previously paired devices.
+- [x] Detect offline or unreachable devices.
+- [x] Securely manage SSH keys and credentials.
+- [x] Execute remote commands asynchronously and retrieve their output, exit codes, and errors.
+- [x] Retrieve CPU, RAM, disk space, architecture, and operating system information.
+
+**Completion criteria:** After closing or restarting Fleet, previously paired devices can be reconnected to without manual pairing, provided that they are reachable and authentication remains valid.
+
+## Phase 2 — Remote Docker management
+
+**Goal:** Allow users to provision and manage individual Docker containers on compatible connected devices.
+
+### 2.1. Docker dependency management
+
+When a device connects, check whether Docker and Compose are available:
+
+```bash
+docker --version
+docker info
+docker compose version
+```
+
+Distinguish between Docker not being installed, the daemon being unavailable, and the SSH user lacking Docker permissions. Offer authorized installation or clear setup instructions for supported Linux hosts. Do not expose the Docker daemon publicly or silently grant elevated privileges.
+
+### 2.2. Docker management layer
+
+Implement a reusable C++ interface that uses the existing SSH connection to invoke Docker CLI operations. For example:
+
+```cpp
+class DockerManager {
+public:
+    bool isDockerAvailable(DeviceId device);
+    ContainerId createContainer(DeviceId device, ContainerConfig config);
+    void startContainer(DeviceId device, ContainerId id);
+    void stopContainer(DeviceId device, ContainerId id);
+    void removeContainer(DeviceId device, ContainerId id);
+    ContainerList listContainers(DeviceId device);
+    std::string getLogs(DeviceId device, ContainerId id);
+    ContainerStats getStats(DeviceId device, ContainerId id);
+};
+```
+
+These methods illustrate the intended interface, not production-ready code. Validate user-supplied configuration, avoid shell injection, and collect structured output when possible. Direct Docker Engine API integration or SSH-based Docker contexts can be evaluated later.
+
+Reference: [Protect access to the Docker daemon](https://docs.docker.com/engine/security/protect-access/).
+
+### 2.3. Container provisioning UI
+
+Support:
+
+- Docker image and container name.
+- Target device.
+- CPU and memory limits.
+- Environment variables.
+- Port mappings.
+- Persistent volumes.
+- Start, stop, restart, inspect, remove, logs, and resource monitoring.
+
+**First test:** Launch Nginx remotely from Fleet. Publish its port on the remote host's loopback interface and create an SSH tunnel so the website is accessible at a localhost URL on the primary computer. Closing Fleet should not delete or stop containers merely because their management connection closed.
+
+## Phase 3 — Connect containers on the same device
+
+**Goal:** Allow related containers to communicate using Docker networking.
+
+### 3.1. Docker networking
+
+Experiment with a user-defined bridge network:
+
+```bash
+docker network create fleet-demo
+
+docker run -d \
+  --name redis \
+  --network fleet-demo \
+  redis:7-alpine
+
+docker run --rm \
+  --network fleet-demo \
+  redis:7-alpine \
+  redis-cli -h redis ping
+```
+
+Expected output:
+
+```text
+PONG
+```
+
+The second container uses the name `redis`, not an IP address. Docker handles name resolution on the shared network.
+
+### 3.2. Introduce projects
+
+A **Project** represents a collection of services belonging to the same application.
+
+Example:
+
+```text
+E-commerce Website
+├── Frontend
+├── Backend
+├── PostgreSQL
+└── Object storage
+```
+
+### 3.3. Integrate Docker Compose
+
+Support importing Compose files, transferring relevant project files securely, and deploying projects on a selected host. Reuse Compose for network creation, service discovery, persistent volumes, dependency ordering, and startup readiness using health checks. Applications must still handle lost connections and retry appropriately.
+
+Do not reinvent Docker Compose.
+
+References: [Networking in Compose](https://docs.docker.com/compose/how-tos/networking/) and [Control startup and shutdown order](https://docs.docker.com/compose/how-tos/startup-order/).
+
+**Completion criteria:** Deploy a multi-container project on one Linux host and verify that its services communicate using service names.
+
+## Phase 4 — Connect containers across physical devices
+
+**Goal:** Allow services belonging to the same project to run on different computers.
+
+```text
+             MacBook (Fleet controller)
+                /                 \
+              SSH                 SSH
+              /                     \
+    Dell laptop                 Desktop PC
+    [Backend]                   [PostgreSQL]
+          \_________________________/
+           Private cross-device network
+```
+
+Docker bridge networks are local to a single host; cross-host networking needs another mechanism.
+
+| Technology | Relative complexity | Purpose |
+| --- | --- | --- |
+| SSH tunnels | Medium | Connect specific service endpoints |
+| Docker Swarm | Medium | Multi-host overlay networking and orchestration |
+| WireGuard | Medium–high | Private network connectivity between hosts |
+| Kubernetes | High | Comprehensive container orchestration |
+| Custom networking | Very high | Maximum implementation control |
+
+**Recommended initial experiment:** Docker Swarm's attachable overlay networks. These allow standalone containers deployed on different Swarm hosts to communicate over a common network while Fleet retains control over placement. Evaluate Swarm services too, before implementing scheduling features that Swarm already provides.
+
+- Use authorized Linux host devices on the same LAN.
+- Choose a reachable, preferably always-on manager and stable node addresses.
+- Obtain explicit approval before changing Swarm membership or firewall settings.
+- Test service name resolution across two hosts.
+- Consider encrypted overlay traffic; do not publish database ports to the public internet.
+- Test network interruptions, shutdowns, restarts, and manager availability.
+
+Swarm does not solve NAT traversal or reliable cross-internet access by itself. It is an experiment, not a permanent architectural commitment.
+
+Reference: [Docker overlay network driver](https://docs.docker.com/engine/network/drivers/overlay/).
+
+**Completion criteria:** A backend container on one Linux machine communicates with a database or other service on another machine over a private network.
+
+## Phase 5 — Implement workload orchestration
+
+**Goal:** Determine where workloads run, manage their dependencies, and maintain their desired state.
+
+### 5.1. Resource monitoring
+
+Collect available CPU, memory, disk space, processor architecture, connectivity, and existing container resource usage from connected hosts.
+
+### 5.2. Workload scheduling
+
+Start with a deterministic algorithm:
+
+1. Exclude offline hosts.
+2. Exclude incompatible hosts.
+3. Exclude hosts with insufficient capacity.
+4. Rank eligible devices.
+5. Reserve the required capacity and deploy.
+6. Verify the outcome and release reservations if deployment fails.
+
+Allow user-selected placement and explain why a device was chosen. Avoid treating CPU and memory limits as guaranteed dedicated capacity.
+
+### 5.3. Dependency management
+
+Represent service relationships as a dependency graph:
+
+```text
+                Frontend
+                    |
+                 Backend
+                /       \
+         PostgreSQL    Object storage
+```
+
+Arrows or lines point from each dependent service to its dependencies. Use topological sorting for startup order and health checks for readiness. Reject dependency cycles rather than guessing a deployment order.
+
+### 5.4. Lifecycle management
+
+- Monitor container health.
+- Implement bounded restart and recovery procedures.
+- Start and stop services in appropriate dependency order.
+- Reconcile the desired project configuration with actual Docker state after reconnecting.
+- Avoid duplicate containers when retries occur; label Fleet-managed resources with stable IDs.
+- Redeploy stateless workloads only when it is safe to do so.
+- Persist project specifications, host assignments, and deployment state locally.
+
+Do not implement automatic migration or failover of stateful resources yet. Persistent volumes are host-local unless explicitly designed otherwise, and they are not backups.
+
+**Completion criteria:** Deploy workloads across devices, observe their state, reconnect successfully after interruptions, and recover from simple stateless failures.
+
+## Phase 6 — Managed databases and object storage
+
+Reuse the container infrastructure to provide higher-level provisioning interfaces.
+
+| Resource | Initial technology | Fleet provides |
+| --- | --- | --- |
+| Compute | Docker | Container provisioning and lifecycle management |
+| Database | PostgreSQL | Database setup, persistent volumes, credentials, connection strings and SQL access |
+| Object storage | S3-compatible server | Bucket creation, credentials, object upload/download, and API access |
+
+Pin stateful resources to their host by default. Preserve data when recreating services. Require explicit authorization before deleting persistent data and implement backups separately.
+
+**Completion criteria:** Provision a database and bucket, connect an application to both, and verify that data survives service recreation.
+
+## Proposed backend architecture
+
+```text
+Fleet
+├── DeviceManager
+│   ├── Device pairing
+│   ├── SSH connections
+│   └── Device monitoring
+├── DockerManager
+│   ├── Images
+│   ├── Containers
+│   ├── Volumes
+│   └── Networks
+├── NetworkManager
+│   ├── SSH tunnels
+│   ├── Cross-device networking
+│   └── Service discovery
+├── ProjectManager
+│   ├── Compose integration
+│   ├── Service definitions
+│   └── Dependency graphs
+├── Orchestrator
+│   ├── Scheduler
+│   ├── Health monitoring
+│   └── Lifecycle management
+└── ResourceManager
+    ├── Databases
+    └── Object storage
+```
+
+## Immediate implementation checklist
+
+- [ ] Detect Docker on the Linux laptop.
+- [ ] Launch an Nginx container remotely from Fleet.
+- [ ] Display running containers and logs.
+- [ ] Access the remote website at localhost on the Mac via SSH tunneling.
+- [ ] Create two containers that communicate on one host.
+- [ ] Deploy an entire Docker Compose project.
+- [ ] Connect containers running on two physical computers.
+
+## Deferred scope
+
+After the main workflows are reliable, introduce structured user policies, optional local AI, advanced failover, safe stateful migration, and cross-network connectivity. Kubernetes is not required for the initial implementation. Test the suitability of Swarm before making it a permanent dependency.
