@@ -7,20 +7,43 @@ import type {
   LocalDockerImage,
   LocalDockerImageListResult
 } from '../shared/types'
-import { execOnDevice, getDeviceClient } from './device-connections'
+import { execOnDevice, getDeviceClient, getDeviceStatus } from './device-connections'
 import { joinCommand } from './shell'
 
 const IMAGE_REF_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/:@-]*$/
 const LIST_TIMEOUT_MS = 15_000
+const REMOTE_IMAGE_INSPECT_TIMEOUT_MS = 20_000
 const TRANSFER_TIMEOUT_MS = 30 * 60 * 1000
 const MAX_CAPTURE_BYTES = 1024 * 1024
 const PROGRESS_INTERVAL_MS = 250
+
+const DOCKER_DAEMON_ERROR_PATTERN =
+  /failed to connect to the docker api|cannot connect to the docker daemon|is the docker daemon running|error during connect|dial unix/i
 
 function localDockerError(error: NodeJS.ErrnoException): string {
   if (error.code === 'ENOENT') {
     return 'Docker is not installed or not available on this computer.'
   }
   return error.message
+}
+
+function localDockerStderrError(stderr: string, fallback: string): string {
+  const detail = stderr.trim()
+  if (DOCKER_DAEMON_ERROR_PATTERN.test(detail)) {
+    return 'Docker is not running on this computer. Start Docker (for example Docker Desktop), then try again.'
+  }
+  return detail || fallback
+}
+
+function offlineTransferMessage(deviceId: string): string {
+  const status = getDeviceStatus(deviceId)
+  if (status.state === 'connecting') {
+    return 'The device is still connecting. Try sending the image again in a moment.'
+  }
+  if (status.retryAt) {
+    return 'The device is offline and Fleet is retrying the connection. Try again shortly.'
+  }
+  return 'The device is not connected. Reconnect it and try again.'
 }
 
 /**
@@ -69,9 +92,10 @@ export function listLocalDockerImages(): Promise<LocalDockerImageListResult> {
         finish({
           ok: false,
           images: [],
-          error:
-            stderr.trim() ||
+          error: localDockerStderrError(
+            stderr,
             `docker image ls failed${code !== null ? ` with exit code ${code}` : '.'}`
+          )
         })
         return
       }
@@ -177,15 +201,27 @@ function getLocalImageId(reference: string): Promise<string | undefined> {
 async function getRemoteImageId(
   deviceId: string,
   reference: string
-): Promise<string | undefined> {
+): Promise<{ id?: string; error?: string }> {
   const result = await execOnDevice(
     deviceId,
     joinCommand(['docker', 'image', 'inspect', '--format', '{{.Id}}', reference]),
-    { timeoutMs: 8_000 }
+    { timeoutMs: REMOTE_IMAGE_INSPECT_TIMEOUT_MS }
   )
-  if (!result.ok || result.code !== 0) return undefined
+  if (!result.ok) {
+    if (!getDeviceClient(deviceId)) {
+      return { error: offlineTransferMessage(deviceId) }
+    }
+    const detail = result.error?.trim()
+    return {
+      error: detail
+        ? `Unable to check the image on the device: ${detail}`
+        : 'The device connection was interrupted while checking the image. Try again.'
+    }
+  }
+  // A non-zero exit code is the normal "image not present" response.
+  if (result.code !== 0) return {}
   const id = (result.stdout ?? '').trim().split(/\s+/)[0]
-  return id && id.startsWith('sha256:') ? id : undefined
+  return id && id.startsWith('sha256:') ? { id } : {}
 }
 
 function openLoadChannel(
@@ -230,13 +266,17 @@ export async function transferImageToDevice(
 
   const client = getDeviceClient(deviceId)
   if (!client) {
-    return { ok: false, error: 'The device is not connected.' }
+    return { ok: false, error: offlineTransferMessage(deviceId) }
   }
 
-  const [localImageId, remoteImageId] = await Promise.all([
+  const [localImageId, remoteImage] = await Promise.all([
     getLocalImageId(reference),
     getRemoteImageId(deviceId, reference)
   ])
+  if (remoteImage.error) {
+    return { ok: false, error: remoteImage.error }
+  }
+  const remoteImageId = remoteImage.id
   if (localImageId && remoteImageId && localImageId === remoteImageId) {
     return {
       ok: true,
@@ -440,9 +480,10 @@ export async function transferImageToDevice(
     save.on('close', (code) => {
       saveExitCode = code
       if (code !== 0 && !saveError) {
-        saveError =
-          localStderr.trim() ||
+        saveError = localDockerStderrError(
+          localStderr,
           `docker save failed${code !== null ? ` with exit code ${code}` : '.'}`
+        )
         try {
           channel.close()
         } catch {

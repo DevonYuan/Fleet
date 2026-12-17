@@ -714,9 +714,9 @@ export function ContainersView(): React.JSX.Element {
       setPortsText('')
       setVolumesText('')
 
+      const firstPort =
         result.portMapping ??
         portsResult.values.find((mapping) => (mapping.protocol ?? 'tcp') === 'tcp')
-      const firstPort = portsResult.values[0]
       if (firstPort && result.containerId && api.openTunnel) {
         try {
           const tunnelResult = await api.openTunnel(selectedDeviceId, firstPort.hostPort)
@@ -725,6 +725,9 @@ export function ContainersView(): React.JSX.Element {
               ...previous,
               [tunnelKey(result.containerId!, firstPort.hostPort)]: tunnelResult.tunnel!
             }))
+            setFormSuccess(
+              `Container “${createdName}” is starting at ${tunnelResult.tunnel.url}`
+            )
           }
         } catch {
           // Tunnel can be opened manually from the container card.
