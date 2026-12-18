@@ -18,6 +18,12 @@ import type {
   ContainerPortPublishResult,
   ContainerStats,
   CreatePolicyRequest,
+  DatabaseBackupDeleteRequest,
+  DatabaseBackupListResult,
+  DatabaseBackupOperationResult,
+  DatabaseBackupRequest,
+  DatabaseBackupRestoreRequest,
+  DatabaseBackupVerifyRequest,
   DeviceConnectionStatus,
   DeviceExecOptions,
   DeviceSnapshot,
@@ -281,6 +287,24 @@ const fleet = {
     ipcRenderer.invoke('resources:action', request),
   runDatabaseSql: (request: PostgresSqlRequest): Promise<PostgresSqlResult> =>
     ipcRenderer.invoke('resources:sql', request),
+  listDatabaseBackups: (resourceId: string): Promise<DatabaseBackupListResult> =>
+    ipcRenderer.invoke('resources:list-backups', resourceId),
+  createDatabaseBackup: (
+    request: DatabaseBackupRequest
+  ): Promise<DatabaseBackupOperationResult> =>
+    ipcRenderer.invoke('resources:create-backup', request),
+  verifyDatabaseBackup: (
+    request: DatabaseBackupVerifyRequest
+  ): Promise<DatabaseBackupOperationResult> =>
+    ipcRenderer.invoke('resources:verify-backup', request),
+  restoreDatabaseBackup: (
+    request: DatabaseBackupRestoreRequest
+  ): Promise<DatabaseBackupOperationResult> =>
+    ipcRenderer.invoke('resources:restore-backup', request),
+  deleteDatabaseBackup: (
+    request: DatabaseBackupDeleteRequest
+  ): Promise<DatabaseBackupOperationResult> =>
+    ipcRenderer.invoke('resources:delete-backup', request),
   listS3Buckets: (resourceId: string): Promise<S3ListBucketsResult> =>
     ipcRenderer.invoke('resources:list-buckets', resourceId),
   createS3Bucket: (request: S3CreateBucketRequest): Promise<S3OperationResult> =>

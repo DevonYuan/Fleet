@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import type {
+  DatabaseBackupInfo,
   DeviceSnapshot,
   ManagedResourceAction,
   ManagedResourceView,
@@ -25,8 +26,28 @@ interface LogsState {
   error?: string
 }
 
+interface BackupsState {
+  loading: boolean
+  backups?: DatabaseBackupInfo[]
+  error?: string
+  busy?: 'create' | 'verify' | 'restore' | 'delete'
+}
+
 const RESOURCE_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/
 const DATABASE_NAME_PATTERN = /^[a-z_][a-z0-9_]{0,62}$/
+
+function formatBytes(value: number): string {
+  if (!Number.isFinite(value) || value < 0) return '—'
+  if (value < 1024) return `${value} B`
+  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`
+  if (value < 1024 * 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(1)} MB`
+  return `${(value / (1024 * 1024 * 1024)).toFixed(2)} GB`
+}
+
+function formatBackupTime(value: string): string {
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString()
+}
 
 function errorText(error: unknown, fallback: string): string {
   return error instanceof Error && error.message ? error.message : fallback
@@ -89,6 +110,11 @@ export function DatabasesView(): React.JSX.Element {
   const [revealPassword, setRevealPassword] = useState<Record<string, boolean>>({})
   const [logsOpen, setLogsOpen] = useState<Record<string, boolean>>({})
   const [logsStates, setLogsStates] = useState<Record<string, LogsState>>({})
+  const [backupsOpen, setBackupsOpen] = useState<Record<string, boolean>>({})
+  const [backupsStates, setBackupsStates] = useState<Record<string, BackupsState>>({})
+  const [restoreConfirm, setRestoreConfirm] = useState<
+    Record<string, { value: string; error?: string }>
+  >({})
 
   async function refreshResources(silent = false): Promise<void> {
     if (!api?.getResourcesOverview) {
@@ -380,6 +406,189 @@ export function DatabasesView(): React.JSX.Element {
     const next = !logsOpen[resource.id]
     setLogsOpen((previous) => ({ ...previous, [resource.id]: next }))
     if (next) void loadLogs(resource)
+  }
+
+  async function loadBackups(resource: ManagedResourceView): Promise<void> {
+    if (!api?.listDatabaseBackups) return
+    setBackupsStates((previous) => ({
+      ...previous,
+      [resource.id]: {
+        ...previous[resource.id],
+        loading: true,
+        error: undefined
+      }
+    }))
+    try {
+      const result = await api.listDatabaseBackups(resource.id)
+      setBackupsStates((previous) => ({
+        ...previous,
+        [resource.id]: {
+          ...previous[resource.id],
+          loading: false,
+          backups: result.backups ?? [],
+          error: result.ok ? undefined : result.error ?? 'Unable to load backups.'
+        }
+      }))
+    } catch (error) {
+      setBackupsStates((previous) => ({
+        ...previous,
+        [resource.id]: {
+          ...previous[resource.id],
+          loading: false,
+          error: errorText(error, 'Unable to load backups.')
+        }
+      }))
+    }
+  }
+
+  function toggleBackups(resource: ManagedResourceView): void {
+    const next = !backupsOpen[resource.id]
+    setBackupsOpen((previous) => ({ ...previous, [resource.id]: next }))
+    if (next) void loadBackups(resource)
+  }
+
+  async function runBackupAction(
+    resource: ManagedResourceView,
+    kind: 'create' | 'verify' | 'restore' | 'delete',
+    backupId?: string,
+    confirmName?: string
+  ): Promise<void> {
+    if (!api || backupsStates[resource.id]?.busy) return
+    if (kind === 'create' && !api.createDatabaseBackup) return
+    if (kind === 'verify' && !api.verifyDatabaseBackup) return
+    if (kind === 'restore' && !api.restoreDatabaseBackup) return
+    if (kind === 'delete' && !api.deleteDatabaseBackup) return
+    if ((kind === 'verify' || kind === 'restore') && !backupId) return
+    if (kind === 'delete' && backupId && api.deleteDatabaseBackup) {
+      const confirmed = window.confirm(
+        `Delete this logical backup of “${resource.name}” from this computer? This cannot be undone.`
+      )
+      if (!confirmed) return
+    }
+    setBackupsStates((previous) => ({
+      ...previous,
+      [resource.id]: {
+        ...previous[resource.id],
+        loading: false,
+        error: undefined,
+        busy: kind
+      }
+    }))
+    setMessages((previous) => {
+      const next = { ...previous }
+      delete next[resource.id]
+      return next
+    })
+    try {
+      let result
+      if (kind === 'create') {
+        result = await api.createDatabaseBackup!({ resourceId: resource.id })
+      } else if (kind === 'verify') {
+        result = await api.verifyDatabaseBackup!({ resourceId: resource.id, backupId: backupId! })
+      } else if (kind === 'restore') {
+        result = await api.restoreDatabaseBackup!({
+          resourceId: resource.id,
+          backupId: backupId!,
+          confirmed: true,
+          confirmName: confirmName ?? ''
+        })
+      } else {
+        result = await api.deleteDatabaseBackup!({
+          resourceId: resource.id,
+          backupId: backupId!,
+          confirmed: true
+        })
+      }
+      setBackupsStates((previous) => ({
+        ...previous,
+        [resource.id]: {
+          ...previous[resource.id],
+          loading: false,
+          busy: undefined,
+          backups: result.backups ?? previous[resource.id]?.backups,
+          error: result.ok ? undefined : result.error ?? 'Backup operation failed.'
+        }
+      }))
+      if (!result.ok) {
+        setMessages((previous) => ({
+          ...previous,
+          [resource.id]: {
+            kind: 'error',
+            text: result.error ?? 'Backup operation failed.'
+          }
+        }))
+        return
+      }
+      let label = 'Backup operation completed.'
+      if (kind === 'create' && result.backup) {
+        label = result.backup.verified
+          ? `Created and verified backup from ${formatBackupTime(result.backup.createdAt)} (${formatBytes(result.backup.sizeBytes)}).`
+          : `Created backup from ${formatBackupTime(result.backup.createdAt)}, but restore verification failed: ${result.backup.verifyError ?? 'unknown error'}`
+      } else if (kind === 'verify' && result.backup) {
+        label = `Restore verification succeeded for the backup from ${formatBackupTime(result.backup.createdAt)}.`
+      } else if (kind === 'restore' && result.backup) {
+        label = `Restored backup from ${formatBackupTime(result.backup.createdAt)}. A pre-restore safety backup was created first.`
+      } else if (kind === 'delete') {
+        label = 'Logical backup deleted from this computer.'
+      }
+      setMessages((previous) => ({
+        ...previous,
+        [resource.id]: { kind: 'success', text: label }
+      }))
+      if (kind === 'restore') {
+        setRestoreConfirm((previous) => {
+          const next = { ...previous }
+          if (backupId) delete next[backupId]
+          return next
+        })
+        void refreshResources(true)
+      }
+    } catch (error) {
+      setBackupsStates((previous) => ({
+        ...previous,
+        [resource.id]: {
+          ...previous[resource.id],
+          loading: false,
+          busy: undefined,
+          error: errorText(error, 'Backup operation failed.')
+        }
+      }))
+      setMessages((previous) => ({
+        ...previous,
+        [resource.id]: {
+          kind: 'error',
+          text: errorText(error, 'Backup operation failed.')
+        }
+      }))
+    }
+  }
+
+  function requestRestore(backupId: string): void {
+    setRestoreConfirm((previous) => ({ ...previous, [backupId]: { value: '' } }))
+  }
+
+  function cancelRestore(backupId: string): void {
+    setRestoreConfirm((previous) => {
+      const next = { ...previous }
+      delete next[backupId]
+      return next
+    })
+  }
+
+  function confirmRestore(resource: ManagedResourceView, backupId: string): void {
+    const entry = restoreConfirm[backupId]
+    if (!entry) return
+    if (entry.value.trim() !== resource.name) {
+      setRestoreConfirm((previous) => ({
+        ...previous,
+        [backupId]: {
+          ...entry,
+          error: `Type “${resource.name}” exactly to confirm the restore.`
+        }
+      }))
+      return
+    }
+    void runBackupAction(resource, 'restore', backupId, entry.value.trim())
   }
 
   async function runSql(resource: ManagedResourceView): Promise<void> {
@@ -716,6 +925,9 @@ export function DatabasesView(): React.JSX.Element {
                 const sqlState = sqlStates[resource.id]
                 const logsVisible = Boolean(logsOpen[resource.id])
                 const logsState = logsStates[resource.id]
+                const backupsVisible = Boolean(backupsOpen[resource.id])
+                const backupsState = backupsStates[resource.id]
+                const backupsBusy = Boolean(backupsState?.busy)
                 const passwordRevealed = Boolean(revealPassword[resource.id])
                 const storageLabel =
                   resource.storageUsageMb !== undefined
@@ -992,9 +1204,10 @@ export function DatabasesView(): React.JSX.Element {
                       <div className="resource-delete-panel">
                         <p className="resources-note">
                           Deleting data for “{resource.name}” permanently removes its container,
-                          persistent volume “{resource.volumeName}” and stored credentials, including
-                          all data. This cannot be undone. Type the exact resource name “{resource.name}”
-                          to confirm.
+                          persistent volume “{resource.volumeName}”, stored credentials and logical
+                          backups of this database on this computer, including all data. This
+                          cannot be undone. Type the exact resource name “{resource.name}” to
+                          confirm.
                         </p>
                         <div className="resource-delete-row">
                           <input
@@ -1057,6 +1270,20 @@ export function DatabasesView(): React.JSX.Element {
                         >
                           {logsVisible ? 'Hide logs' : 'Logs'}
                         </button>
+                        <button
+                          className="containers-btn secondary small"
+                          type="button"
+                          onClick={() => toggleBackups(resource)}
+                          disabled={resource.state === 'offline'}
+                        >
+                          {backupsVisible
+                            ? 'Hide backups'
+                            : `Backups${
+                                backupsState?.backups
+                                  ? ` (${backupsState.backups.length})`
+                                  : ''
+                              }`}
+                        </button>
                         {logsVisible && (
                           <button
                             className="containers-btn secondary small"
@@ -1078,6 +1305,164 @@ export function DatabasesView(): React.JSX.Element {
                           <pre className="resource-sql-output">
                             {logsState?.logs || '(no log output)'}
                           </pre>
+                        </div>
+                      )}
+                      {backupsVisible && (
+                        <div className="resource-sql-panel resource-backups-panel">
+                          <div className="resource-sql-actions">
+                            <button
+                              className="containers-btn primary small"
+                              type="button"
+                              onClick={() => void runBackupAction(resource, 'create')}
+                              disabled={!running || backupsBusy}
+                            >
+                              {backupsState?.busy === 'create' ? 'Creating backup…' : 'Create backup'}
+                            </button>
+                            <button
+                              className="containers-btn secondary small"
+                              type="button"
+                              onClick={() => void loadBackups(resource)}
+                              disabled={backupsState?.loading || backupsBusy}
+                            >
+                              {backupsState?.loading ? 'Refreshing…' : 'Refresh backups'}
+                            </button>
+                            {!running && (
+                              <span className="resources-muted-inline">
+                                Start the database to create or restore backups.
+                              </span>
+                            )}
+                          </div>
+                          <p className="resources-note">
+                            Logical backups use <code>pg_dump</code> custom format and are stored on
+                            this computer with mode 0600. Each backup is verified by restoring it to
+                            a disposable database with <code>pg_restore</code> before being marked
+                            verified. Restoring replaces the current database and creates a
+                            pre-restore safety backup first.
+                          </p>
+                          {backupsState?.backups?.length === 0 && (
+                            <p className="containers-muted">No backups yet.</p>
+                          )}
+                          {backupsState?.backups?.map((backup) => (
+                            <div className="resource-backup-item" key={backup.id}>
+                              <div className="resource-backup-head">
+                                <strong>{formatBackupTime(backup.createdAt)}</strong>
+                                <span>{formatBytes(backup.sizeBytes)}</span>
+                                <span
+                                  className={
+                                    backup.verified
+                                      ? 'resource-backup-badge verified'
+                                      : 'resource-backup-badge unverified'
+                                  }
+                                >
+                                  {backup.verified ? 'Verified' : 'Unverified'}
+                                </span>
+                                {backup.kind === 'pre-restore' && (
+                                  <span className="resource-backup-badge">pre-restore safety</span>
+                                )}
+                                {backup.lastRestoredAt && (
+                                  <span className="resources-muted-inline">
+                                    restored {formatBackupTime(backup.lastRestoredAt)}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="resource-meta">
+                                <span>sha256 {backup.sha256.slice(0, 16)}…</span>
+                                {backup.tableCount !== undefined && (
+                                  <span>{backup.tableCount} objects</span>
+                                )}
+                                {backup.verifiedAt && (
+                                  <span>verified {formatBackupTime(backup.verifiedAt)}</span>
+                                )}
+                              </div>
+                              {backup.verifyError && (
+                                <p className="containers-error resource-error">{backup.verifyError}</p>
+                              )}
+                              <div className="resource-actions">
+                                <button
+                                  className="containers-btn secondary small"
+                                  type="button"
+                                  onClick={() => void runBackupAction(resource, 'verify', backup.id)}
+                                  disabled={backupsBusy || !running}
+                                >
+                                  {backupsState?.busy === 'verify' ? 'Verifying…' : 'Verify'}
+                                </button>
+                                <button
+                                  className="containers-btn secondary small"
+                                  type="button"
+                                  onClick={() => requestRestore(backup.id)}
+                                  disabled={backupsBusy || !running || !backup.verified}
+                                  title={
+                                    backup.verified
+                                      ? 'Restore this backup'
+                                      : 'Verify the backup before restoring'
+                                  }
+                                >
+                                  Restore
+                                </button>
+                                <button
+                                  className="containers-btn secondary small"
+                                  type="button"
+                                  onClick={() => void runBackupAction(resource, 'delete', backup.id)}
+                                  disabled={backupsBusy}
+                                >
+                                  {backupsState?.busy === 'delete' ? 'Deleting…' : 'Delete backup'}
+                                </button>
+                              </div>
+                              {restoreConfirm[backup.id] && (
+                                <div className="resource-delete-panel">
+                                  <p className="resources-note">
+                                    Restoring this backup replaces the current database “
+                                    {resource.name}” with the backup contents. A pre-restore safety
+                                    backup is created first. Type the exact resource name “
+                                    {resource.name}” to confirm.
+                                  </p>
+                                  <div className="resource-delete-row">
+                                    <input
+                                      type="text"
+                                      aria-label="Confirm restore resource name"
+                                      value={restoreConfirm[backup.id].value}
+                                      placeholder={resource.name}
+                                      onChange={(event) =>
+                                        setRestoreConfirm((previous) => ({
+                                          ...previous,
+                                          [backup.id]: { value: event.target.value }
+                                        }))
+                                      }
+                                      spellCheck={false}
+                                      autoCapitalize="none"
+                                      autoCorrect="off"
+                                      disabled={backupsBusy}
+                                    />
+                                    <button
+                                      className="containers-btn primary small danger"
+                                      type="button"
+                                      onClick={() => confirmRestore(resource, backup.id)}
+                                      disabled={
+                                        backupsBusy || !restoreConfirm[backup.id].value.trim()
+                                      }
+                                    >
+                                      {backupsState?.busy === 'restore'
+                                        ? 'Restoring…'
+                                        : 'Restore backup'}
+                                    </button>
+                                    <button
+                                      className="containers-btn secondary small"
+                                      type="button"
+                                      onClick={() => cancelRestore(backup.id)}
+                                      disabled={backupsBusy}
+                                    >
+                                      Cancel
+                                    </button>
+                                  </div>
+                                  {restoreConfirm[backup.id].error && (
+                                    <p className="containers-error">
+                                      {restoreConfirm[backup.id].error}
+                                    </p>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          ))}
                         </div>
                       )}
                       {sqlVisible && (

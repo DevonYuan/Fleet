@@ -17,6 +17,12 @@ import type {
   ContainerPortPublishResult,
   ContainerStats,
   CreatePolicyRequest,
+  DatabaseBackupDeleteRequest,
+  DatabaseBackupListResult,
+  DatabaseBackupOperationResult,
+  DatabaseBackupRequest,
+  DatabaseBackupRestoreRequest,
+  DatabaseBackupVerifyRequest,
   DeviceConnectionStatus,
   DeviceExecOptions,
   DeviceSnapshot,
@@ -205,6 +211,19 @@ declare global {
       createStorage: (request: ResourceCreateStorageRequest) => Promise<ResourceCreateResult>
       resourceAction: (request: ResourceActionRequest) => Promise<ResourceOperationResult>
       runDatabaseSql: (request: PostgresSqlRequest) => Promise<PostgresSqlResult>
+      listDatabaseBackups: (resourceId: string) => Promise<DatabaseBackupListResult>
+      createDatabaseBackup: (
+        request: DatabaseBackupRequest
+      ) => Promise<DatabaseBackupOperationResult>
+      verifyDatabaseBackup: (
+        request: DatabaseBackupVerifyRequest
+      ) => Promise<DatabaseBackupOperationResult>
+      restoreDatabaseBackup: (
+        request: DatabaseBackupRestoreRequest
+      ) => Promise<DatabaseBackupOperationResult>
+      deleteDatabaseBackup: (
+        request: DatabaseBackupDeleteRequest
+      ) => Promise<DatabaseBackupOperationResult>
       listS3Buckets: (resourceId: string) => Promise<S3ListBucketsResult>
       createS3Bucket: (request: S3CreateBucketRequest) => Promise<S3OperationResult>
       deleteS3Bucket: (request: S3DeleteBucketRequest) => Promise<S3OperationResult>

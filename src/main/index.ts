@@ -1,6 +1,6 @@
 import { app, BrowserWindow, ipcMain, shell, type WebContents } from 'electron'
 import { join } from 'node:path'
-import type { ActivityListResult, AiConfigResult, AiModelListResult, AiSaveConfigRequest, AiTestRequest, AiTestResult, AppInfo, ComposeProject, ComposeProjectDeployRequest, ContainerActionRequest, ContainerConfig, ContainerInspectResult, ContainerListResult, ContainerLogsResult, ContainerPortPublishRequest, ContainerPortPublishResult, ContainerStats, CreatePolicyRequest, DeviceConnectionStatus, DeviceExecRequest, DeviceSnapshot, DockerEnvironment, DockerOperationResult, ImageTransferResult, LocalDeviceInfo, LocalDockerImageListResult, LocalTunnelInfo, OverlayNetworkCreateRequest, OverlayNetworkCreateResult, OverlayNetworkListResult, OverlayNetworkRemoveRequest, OverlayNetworkRemoveResult, PairedDevice, PairedDeviceRemovalResult, PoliciesOverviewResult, PolicyOperationResult, PolicyTranslationRequest, PolicyTranslationResult, PostgresSqlRequest, PostgresSqlResult, ProjectActionRequest, ProjectDeployResult, ProjectLogsResult, ProjectOperationResult, ProjectStatusResult, ResourceActionRequest, ResourceCreateDatabaseRequest, ResourceCreateResult, ResourceCreateStorageRequest, ResourceOperationResult, ResourcesOverviewResult, S3CreateBucketRequest, S3DeleteBucketRequest, S3DeleteObjectRequest, S3GetObjectRequest, S3GetObjectResult, S3ListBucketsResult, S3ListObjectsRequest, S3ListObjectsResult, S3OperationResult, S3PutObjectRequest, S3SaveObjectResult, SshConnectionOptions, SshDiscoveryResult, SshExecResult, SshPairProgress, SshPairRequest, SshPairResult, SshServerStatus, SshServerToggleResult, SshStatus, SshTestResult, SwarmInfo, SwarmInitRequest, SwarmInitResult, SwarmJoinRequest, SwarmJoinResult, SwarmJoinRole, SwarmJoinTokenResult, SwarmLeaveRequest, SwarmLeaveResult, SwarmNodeRemoveRequest, SwarmNodeRemoveResult, TunnelCloseResult, TunnelOpenResult, UpdatePolicyRequest, WorkloadActionRequest, WorkloadCreateRequest, WorkloadCreateResult, WorkloadDiagnosisRequest, WorkloadDiagnosisResult, WorkloadOperationResult, WorkloadUpdatedEvent, WorkloadsOverviewResult } from '../shared/types'
+import type { ActivityListResult, AiConfigResult, AiModelListResult, AiSaveConfigRequest, AiTestRequest, AiTestResult, AppInfo, ComposeProject, ComposeProjectDeployRequest, ContainerActionRequest, ContainerConfig, ContainerInspectResult, ContainerListResult, ContainerLogsResult, ContainerPortPublishRequest, ContainerPortPublishResult, ContainerStats, CreatePolicyRequest, DatabaseBackupDeleteRequest, DatabaseBackupListResult, DatabaseBackupOperationResult, DatabaseBackupRequest, DatabaseBackupRestoreRequest, DatabaseBackupVerifyRequest, DeviceConnectionStatus, DeviceExecRequest, DeviceSnapshot, DockerEnvironment, DockerOperationResult, ImageTransferResult, LocalDeviceInfo, LocalDockerImageListResult, LocalTunnelInfo, OverlayNetworkCreateRequest, OverlayNetworkCreateResult, OverlayNetworkListResult, OverlayNetworkRemoveRequest, OverlayNetworkRemoveResult, PairedDevice, PairedDeviceRemovalResult, PoliciesOverviewResult, PolicyOperationResult, PolicyTranslationRequest, PolicyTranslationResult, PostgresSqlRequest, PostgresSqlResult, ProjectActionRequest, ProjectDeployResult, ProjectLogsResult, ProjectOperationResult, ProjectStatusResult, ResourceActionRequest, ResourceCreateDatabaseRequest, ResourceCreateResult, ResourceCreateStorageRequest, ResourceOperationResult, ResourcesOverviewResult, S3CreateBucketRequest, S3DeleteBucketRequest, S3DeleteObjectRequest, S3GetObjectRequest, S3GetObjectResult, S3ListBucketsResult, S3ListObjectsRequest, S3ListObjectsResult, S3OperationResult, S3PutObjectRequest, S3SaveObjectResult, SshConnectionOptions, SshDiscoveryResult, SshExecResult, SshPairProgress, SshPairRequest, SshPairResult, SshServerStatus, SshServerToggleResult, SshStatus, SshTestResult, SwarmInfo, SwarmInitRequest, SwarmInitResult, SwarmJoinRequest, SwarmJoinResult, SwarmJoinRole, SwarmJoinTokenResult, SwarmLeaveRequest, SwarmLeaveResult, SwarmNodeRemoveRequest, SwarmNodeRemoveResult, TunnelCloseResult, TunnelOpenResult, UpdatePolicyRequest, WorkloadActionRequest, WorkloadCreateRequest, WorkloadCreateResult, WorkloadDiagnosisRequest, WorkloadDiagnosisResult, WorkloadOperationResult, WorkloadUpdatedEvent, WorkloadsOverviewResult } from '../shared/types'
 import { listActivity } from './activity'
 import {
   diagnoseWorkloadService,
@@ -63,19 +63,24 @@ import {
   updatePolicy
 } from './policies'
 import {
+  createDatabaseBackup,
   createDatabaseResource,
   createS3Bucket,
   createStorageResource,
+  deleteDatabaseBackup,
   deleteS3Bucket,
   deleteS3Object,
   getResourcesOverview,
   getS3Object,
+  listDatabaseBackups,
   listS3Buckets,
   listS3Objects,
   performResourceAction,
   putS3Object,
+  restoreDatabaseBackup,
   runPostgresSql,
-  saveS3Object
+  saveS3Object,
+  verifyDatabaseBackup
 } from './resources'
 import { execOverSsh, getSshStatus, testSshConnection } from './ssh'
 import { revokeSshConnections } from './ssh-connections'
@@ -409,6 +414,31 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     'resources:sql',
     (_event, request: PostgresSqlRequest): Promise<PostgresSqlResult> => runPostgresSql(request)
+  )
+  ipcMain.handle(
+    'resources:list-backups',
+    (_event, resourceId: string): Promise<DatabaseBackupListResult> =>
+      listDatabaseBackups(resourceId)
+  )
+  ipcMain.handle(
+    'resources:create-backup',
+    (_event, request: DatabaseBackupRequest): Promise<DatabaseBackupOperationResult> =>
+      createDatabaseBackup(request)
+  )
+  ipcMain.handle(
+    'resources:verify-backup',
+    (_event, request: DatabaseBackupVerifyRequest): Promise<DatabaseBackupOperationResult> =>
+      verifyDatabaseBackup(request)
+  )
+  ipcMain.handle(
+    'resources:restore-backup',
+    (_event, request: DatabaseBackupRestoreRequest): Promise<DatabaseBackupOperationResult> =>
+      restoreDatabaseBackup(request)
+  )
+  ipcMain.handle(
+    'resources:delete-backup',
+    (_event, request: DatabaseBackupDeleteRequest): Promise<DatabaseBackupOperationResult> =>
+      deleteDatabaseBackup(request)
   )
   ipcMain.handle(
     'resources:list-buckets',

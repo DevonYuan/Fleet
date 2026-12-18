@@ -62,6 +62,15 @@ function sftpWriteFile(sftp: SFTPWrapper, target: string, data: Buffer): Promise
   })
 }
 
+function sftpReadFile(sftp: SFTPWrapper, target: string): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    sftp.readFile(target, (error, data) => {
+      if (error) reject(error)
+      else resolve(data)
+    })
+  })
+}
+
 async function ensureRemoteDir(
   sftp: SFTPWrapper,
   absolutePath: string,
@@ -133,6 +142,104 @@ export async function writeRemoteSecretFiles(
   }
 }
 
+
+const DIR_SEGMENT_PATTERN = /^[A-Za-z0-9._-]{1,64}$/
+
+/**
+ * Ensures a private directory under the remote user's home directory exists.
+ * Returns the absolute path. Segments are validated to avoid traversal.
+ */
+export async function ensureRemotePrivateDir(
+  deviceId: string,
+  segments: string[]
+): Promise<{ ok: boolean; dir?: string; error?: string }> {
+  if (segments.length === 0 || segments.some((segment) => !DIR_SEGMENT_PATTERN.test(segment))) {
+    return { ok: false, error: 'Invalid remote directory path.' }
+  }
+  const client = getDeviceClient(deviceId)
+  if (!client) return { ok: false, error: 'The device is not connected.' }
+  let sftp: SFTPWrapper | null = null
+  try {
+    sftp = await openSftp(client)
+    const home = await sftpRealpath(sftp, '.')
+    let dir = home
+    for (const segment of segments) {
+      dir = posix.join(dir, segment)
+      await ensureRemoteDir(sftp, dir, 0o700)
+      await sftpChmod(sftp, dir, 0o700).catch(() => undefined)
+    }
+    return { ok: true, dir }
+  } catch (error) {
+    return {
+      ok: false,
+      error: error instanceof Error ? error.message : 'Unable to create the remote directory.'
+    }
+  } finally {
+    sftp?.end()
+  }
+}
+
+export async function writeRemoteFileToDir(
+  deviceId: string,
+  dir: string,
+  fileName: string,
+  data: Buffer
+): Promise<{ ok: boolean; path?: string; error?: string }> {
+  if (!dir.startsWith('/') || !FILE_NAME_PATTERN.test(fileName)) {
+    return { ok: false, error: 'Invalid remote file path.' }
+  }
+  const client = getDeviceClient(deviceId)
+  if (!client) return { ok: false, error: 'The device is not connected.' }
+  let sftp: SFTPWrapper | null = null
+  try {
+    sftp = await openSftp(client)
+    const target = posix.join(dir, fileName)
+    await sftpWriteFile(sftp, target, data)
+    await sftpChmod(sftp, target, 0o600).catch(() => undefined)
+    return { ok: true, path: target }
+  } catch (error) {
+    return {
+      ok: false,
+      error: error instanceof Error ? error.message : 'Unable to write the remote file.'
+    }
+  } finally {
+    sftp?.end()
+  }
+}
+
+export async function readRemoteFileBuffer(
+  deviceId: string,
+  remotePath: string
+): Promise<{ ok: boolean; data?: Buffer; error?: string }> {
+  if (!remotePath.startsWith('/') || remotePath.includes('\0')) {
+    return { ok: false, error: 'Invalid remote file path.' }
+  }
+  const client = getDeviceClient(deviceId)
+  if (!client) return { ok: false, error: 'The device is not connected.' }
+  let sftp: SFTPWrapper | null = null
+  try {
+    sftp = await openSftp(client)
+    const data = await sftpReadFile(sftp, remotePath)
+    return { ok: true, data }
+  } catch (error) {
+    return {
+      ok: false,
+      error: error instanceof Error ? error.message : 'Unable to read the remote file.'
+    }
+  } finally {
+    sftp?.end()
+  }
+}
+
+export async function removeRemoteFile(
+  deviceId: string,
+  remotePath: string | undefined
+): Promise<void> {
+  if (!remotePath || !remotePath.startsWith('/') || remotePath.includes('\0')) return
+  await execOnDevice(deviceId, `rm -f -- ${shellQuote(remotePath)}`, {
+    timeoutMs: 15_000
+  }).catch(() => undefined)
+}
 export async function removeRemoteSecretDir(
   deviceId: string,
   dir: string | undefined

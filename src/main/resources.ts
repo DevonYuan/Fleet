@@ -5,6 +5,13 @@ import http from 'node:http'
 import { dirname, join, posix } from 'node:path'
 import type {
   ContainerConfig,
+  DatabaseBackupDeleteRequest,
+  DatabaseBackupInfo,
+  DatabaseBackupListResult,
+  DatabaseBackupOperationResult,
+  DatabaseBackupRequest,
+  DatabaseBackupRestoreRequest,
+  DatabaseBackupVerifyRequest,
   ManagedResourceKind,
   ManagedResourceView,
   PostgresSqlRequest,
@@ -40,9 +47,16 @@ import { getPairedDeviceById } from './paired-devices'
 import { checkResourcePolicies } from './policies'
 import { logActivity } from './activity'
 import { closeTunnel, listTunnels, openTunnel } from './ssh-tunnels'
-import { removeRemoteSecretDir, writeRemoteSecretFiles } from './remote-files'
+import {
+  ensureRemotePrivateDir,
+  readRemoteFileBuffer,
+  removeRemoteFile,
+  removeRemoteSecretDir,
+  writeRemoteFileToDir,
+  writeRemoteSecretFiles
+} from './remote-files'
 import { selectResourcePlacement } from './orchestrator'
-import { shellQuote } from './shell'
+import { joinCommand, shellQuote } from './shell'
 
 const RESOURCE_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/
 const NETWORK_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/
@@ -74,6 +88,10 @@ const MAX_SQL_BYTES = 50_000
 const MAX_SQL_OUTPUT_CHARS = 100_000
 const SQL_STATEMENT_TIMEOUT_MS = 30_000
 const MAX_KEY_LENGTH = 1024
+const BACKUP_OPERATION_TIMEOUT_MS = 10 * 60 * 1000
+const BACKUP_ID_PATTERN = /^[a-f0-9-]{36}$/i
+const BACKUP_KIND_MANUAL = 'manual'
+const BACKUP_KIND_PRE_RESTORE = 'pre-restore'
 
 interface PostgresTemplate {
   version: number
@@ -140,6 +158,13 @@ interface StoredResource {
 interface ResourceStore {
   version: 1
   resources: StoredResource[]
+}
+
+interface BackupRecord extends DatabaseBackupInfo {}
+
+interface BackupManifest {
+  version: 1
+  backups: BackupRecord[]
 }
 
 interface ResourceCredentials {
@@ -1876,6 +1901,11 @@ export function performResourceAction(
       }
 
       await removeRemoteSecretDir(resource.deviceId, resource.secretDir)
+      await withBackupLock(async () => {
+        await fs
+          .rm(backupDirFor(resource.id), { recursive: true, force: true })
+          .catch(() => undefined)
+      })
       await removeResourceRecord(resource.id)
       return { ok: true, removedId: resource.id }
     }
@@ -2050,6 +2080,685 @@ export async function runPostgresSql(request: PostgresSqlRequest): Promise<Postg
     }
   }
   return { ok: true, output: output || '(no output)' }
+}
+
+// PostgreSQL logical backups ------------------------------------------------
+
+let backupQueue: Promise<void> = Promise.resolve()
+
+function withBackupLock<T>(operation: () => Promise<T>): Promise<T> {
+  const run = backupQueue.then(operation, operation)
+  backupQueue = run.then(
+    () => undefined,
+    () => undefined
+  )
+  return run
+}
+
+const BACKUP_RESOURCE_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/
+
+function backupDirFor(resourceId: string): string {
+  return join(app.getPath('userData'), 'backups', resourceId)
+}
+
+function backupFilePathFor(resourceId: string, backupId: string): string {
+  return join(backupDirFor(resourceId), `${backupId}.dump`)
+}
+
+function sortBackupRecords(backups: BackupRecord[]): BackupRecord[] {
+  return [...backups].sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+}
+
+async function readBackupManifest(resourceId: string): Promise<BackupManifest> {
+  try {
+    const raw = await fs.readFile(join(backupDirFor(resourceId), 'manifest.json'), 'utf8')
+    const parsed = JSON.parse(raw) as Partial<BackupManifest>
+    if (parsed && Array.isArray(parsed.backups)) {
+      const backups = parsed.backups.filter(
+        (item): item is BackupRecord =>
+          Boolean(item) &&
+          typeof item.id === 'string' &&
+          typeof item.resourceId === 'string' &&
+          typeof item.createdAt === 'string'
+      )
+      return { version: 1, backups: sortBackupRecords(backups) }
+    }
+  } catch {
+    // Missing or invalid manifest: treat as no backups.
+  }
+  return { version: 1, backups: [] }
+}
+
+async function writeBackupManifest(resourceId: string, manifest: BackupManifest): Promise<void> {
+  const dir = backupDirFor(resourceId)
+  await fs.mkdir(dir, { recursive: true, mode: 0o700 })
+  await fs.chmod(dir, 0o700).catch(() => undefined)
+  const path = join(dir, 'manifest.json')
+  const tempPath = `${path}.${process.pid}.tmp`
+  await fs.writeFile(tempPath, JSON.stringify(manifest, null, 2), { mode: 0o600 })
+  await fs.rename(tempPath, path)
+  await fs.chmod(path, 0o600).catch(() => undefined)
+}
+
+function toBackupInfo(backup: BackupRecord): DatabaseBackupInfo {
+  return { ...backup }
+}
+
+async function findPostgresResource(
+  resourceId: string
+): Promise<{ resource?: StoredResource; error?: string }> {
+  const trimmed = resourceId?.trim() ?? ''
+  if (!trimmed) return { error: 'Select a database resource.' }
+  const store = await readStore()
+  const resource = store.resources.find((item) => item.id === trimmed)
+  if (!resource || resource.kind !== 'postgres' || !resource.postgres) {
+    return { error: 'The PostgreSQL database resource was not found.' }
+  }
+  return { resource }
+}
+
+async function ensureBackupContainerReady(resource: StoredResource): Promise<string | undefined> {
+  const dockerError = await ensureDeviceDocker(resource.deviceId)
+  if (dockerError) return dockerError
+  const existing = await containerExists(resource.deviceId, resource.containerName)
+  if (existing.error) return existing.error
+  if (!existing.exists) {
+    return `The database container for “${resource.name}” is missing. Use Recreate to restore it before creating or restoring backups.`
+  }
+  if (existing.resourceId !== resource.id) {
+    return `Container “${resource.containerName}” is not managed by this resource.`
+  }
+  const status = await execDocker(
+    resource.deviceId,
+    ['inspect', '--format', '{{.State.Status}}', resource.containerName],
+    12_000
+  )
+  if (!status.ok || status.code !== 0) {
+    const detail = [status.stderr?.trim(), status.error?.trim()].filter(Boolean).join('\n')
+    return detail || 'Unable to inspect the database container.'
+  }
+  const value = (status.stdout ?? '').trim().toLowerCase()
+  if (value !== 'running') {
+    return `The database container is ${value || 'not running'}. Start the database before creating or restoring backups.`
+  }
+  return undefined
+}
+
+async function dumpPostgresToRemoteFile(
+  resource: StoredResource,
+  remotePath: string
+): Promise<{ ok: boolean; error?: string }> {
+  if (!resource.postgres) return { ok: false, error: 'The database metadata is missing.' }
+  const command =
+    `${joinCommand([
+      'docker',
+      'exec',
+      resource.containerName,
+      'pg_dump',
+      '-U',
+      resource.postgres.username,
+      '-d',
+      resource.postgres.database,
+      '--format=custom',
+      '--no-owner',
+      '--no-privileges',
+      '--compress=6'
+    ])} > ${shellQuote(remotePath)}`
+  const result = await execOnDevice(resource.deviceId, command, {
+    timeoutMs: BACKUP_OPERATION_TIMEOUT_MS
+  })
+  if (!result.ok || result.code !== 0) {
+    const detail = [result.stderr?.trim(), result.error?.trim(), result.stdout?.trim()]
+      .filter(Boolean)
+      .join('\n')
+    return { ok: false, error: detail || 'pg_dump failed.' }
+  }
+  return { ok: true }
+}
+
+async function restorePostgresFromRemoteFile(
+  resource: StoredResource,
+  targetDatabase: string,
+  remotePath: string
+): Promise<{ ok: boolean; error?: string }> {
+  if (!resource.postgres) return { ok: false, error: 'The database metadata is missing.' }
+  const command =
+    `${joinCommand([
+      'docker',
+      'exec',
+      '-i',
+      resource.containerName,
+      'pg_restore',
+      '-U',
+      resource.postgres.username,
+      '-d',
+      targetDatabase,
+      '--no-owner',
+      '--no-privileges',
+      '--exit-on-error'
+    ])} < ${shellQuote(remotePath)}`
+  const result = await execOnDevice(resource.deviceId, command, {
+    timeoutMs: BACKUP_OPERATION_TIMEOUT_MS
+  })
+  if (!result.ok || result.code !== 0) {
+    const detail = [result.stderr?.trim(), result.error?.trim(), result.stdout?.trim()]
+      .filter(Boolean)
+      .join('\n')
+    return { ok: false, error: detail || 'pg_restore failed.' }
+  }
+  return { ok: true }
+}
+
+async function createPostgresDatabase(
+  resource: StoredResource,
+  database: string
+): Promise<{ ok: boolean; error?: string }> {
+  if (!resource.postgres) return { ok: false, error: 'The database metadata is missing.' }
+  const result = await execDocker(
+    resource.deviceId,
+    [
+      'exec',
+      resource.containerName,
+      'createdb',
+      '-U',
+      resource.postgres.username,
+      '--owner',
+      resource.postgres.username,
+      database
+    ],
+    60_000
+  )
+  if (!result.ok || result.code !== 0) {
+    const detail = [result.stderr?.trim(), result.error?.trim()].filter(Boolean).join('\n')
+    return { ok: false, error: detail || `Unable to create database “${database}”.` }
+  }
+  return { ok: true }
+}
+
+async function dropPostgresDatabase(
+  resource: StoredResource,
+  database: string
+): Promise<{ ok: boolean; error?: string }> {
+  if (!resource.postgres) return { ok: false, error: 'The database metadata is missing.' }
+  const result = await execDocker(
+    resource.deviceId,
+    [
+      'exec',
+      resource.containerName,
+      'dropdb',
+      '-U',
+      resource.postgres.username,
+      '--if-exists',
+      '--force',
+      database
+    ],
+    60_000
+  )
+  if (!result.ok || result.code !== 0) {
+    const detail = [result.stderr?.trim(), result.error?.trim()].filter(Boolean).join('\n')
+    return { ok: false, error: detail || `Unable to drop database “${database}”.` }
+  }
+  return { ok: true }
+}
+
+async function countPostgresObjects(
+  resource: StoredResource,
+  database: string
+): Promise<{ ok: boolean; count?: number; error?: string }> {
+  if (!resource.postgres) return { ok: false, error: 'The database metadata is missing.' }
+  const sql =
+    "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace " +
+    "WHERE c.relkind IN ('r','p','v','m','S') AND n.nspname NOT IN ('pg_catalog','information_schema','pg_toast') " +
+    "AND n.nspname NOT LIKE 'pg_temp_%' AND n.nspname NOT LIKE 'pg_toast_temp_%'"
+  const result = await execDocker(
+    resource.deviceId,
+    [
+      'exec',
+      resource.containerName,
+      'psql',
+      '-U',
+      resource.postgres.username,
+      '-d',
+      database,
+      '-X',
+      '-tAc',
+      sql
+    ],
+    30_000
+  )
+  if (!result.ok || result.code !== 0) {
+    const detail = [result.stderr?.trim(), result.error?.trim()].filter(Boolean).join('\n')
+    return { ok: false, error: detail || 'Unable to count database objects.' }
+  }
+  const value = (result.stdout ?? '').trim()
+  const count = Number.parseInt(value, 10)
+  if (!Number.isInteger(count)) {
+    return { ok: false, error: 'Unexpected object count from PostgreSQL.' }
+  }
+  return { ok: true, count }
+}
+
+async function verifyPostgresDumpOnDisposableDatabase(
+  resource: StoredResource,
+  remotePath: string
+): Promise<{ ok: boolean; tableCount?: number; error?: string }> {
+  if (!resource.postgres) return { ok: false, error: 'The database metadata is missing.' }
+  const sourceCount = await countPostgresObjects(resource, resource.postgres.database)
+  const tempDatabase = `fleet_verify_${randomBytes(8).toString('hex')}`
+  const created = await createPostgresDatabase(resource, tempDatabase)
+  if (!created.ok) {
+    return {
+      ok: false,
+      error: `Unable to create a disposable verification database: ${created.error ?? 'unknown error'}`
+    }
+  }
+  try {
+    const restored = await restorePostgresFromRemoteFile(resource, tempDatabase, remotePath)
+    if (!restored.ok) {
+      return {
+        ok: false,
+        error: `Restore to the disposable verification database failed: ${
+          restored.error ?? 'unknown error'
+        }`
+      }
+    }
+    const restoredCount = await countPostgresObjects(resource, tempDatabase)
+    if (!restoredCount.ok || restoredCount.count === undefined) {
+      return {
+        ok: false,
+        error: `Unable to inspect the restored verification database: ${
+          restoredCount.error ?? 'unknown error'
+        }`
+      }
+    }
+    if (
+      sourceCount.ok &&
+      sourceCount.count !== undefined &&
+      sourceCount.count !== restoredCount.count
+    ) {
+      return {
+        ok: false,
+        tableCount: restoredCount.count,
+        error: `Restore verification found ${restoredCount.count} objects in the disposable database, but the source has ${sourceCount.count}.`
+      }
+    }
+    return { ok: true, tableCount: restoredCount.count }
+  } finally {
+    await dropPostgresDatabase(resource, tempDatabase)
+  }
+}
+
+async function createBackupInternal(
+  resource: StoredResource,
+  kind: BackupRecord['kind']
+): Promise<{ ok: boolean; backup?: DatabaseBackupInfo; error?: string }> {
+  const readyError = await ensureBackupContainerReady(resource)
+  if (readyError) return { ok: false, error: readyError }
+
+  const backupId = randomUUID()
+  const createdAt = nowIso()
+  const remoteDirResult = await ensureRemotePrivateDir(resource.deviceId, [
+    '.fleet',
+    'backups',
+    resource.id
+  ])
+  if (!remoteDirResult.ok || !remoteDirResult.dir) {
+    return {
+      ok: false,
+      error: remoteDirResult.error ?? 'Unable to prepare a temporary backup directory on the device.'
+    }
+  }
+  const remotePath = posix.join(remoteDirResult.dir, `${backupId}.dump`)
+  let data: Buffer
+  try {
+    const dumped = await dumpPostgresToRemoteFile(resource, remotePath)
+    if (!dumped.ok) {
+      return { ok: false, error: dumped.error ?? 'pg_dump failed.' }
+    }
+    const verified = await verifyPostgresDumpOnDisposableDatabase(resource, remotePath)
+    const read = await readRemoteFileBuffer(resource.deviceId, remotePath)
+    if (!read.ok || !read.data) {
+      return {
+        ok: false,
+        error: read.error ?? 'Unable to read the database dump from the device.'
+      }
+    }
+    if (read.data.length === 0) {
+      return { ok: false, error: 'The database dump is empty.' }
+    }
+    data = read.data
+    const sha256 = createHash('sha256').update(data).digest('hex')
+    const dir = backupDirFor(resource.id)
+    await fs.mkdir(dir, { recursive: true, mode: 0o700 })
+    await fs.chmod(dir, 0o700).catch(() => undefined)
+    const filePath = backupFilePathFor(resource.id, backupId)
+    const tempPath = `${filePath}.${process.pid}.tmp`
+    await fs.writeFile(tempPath, data, { mode: 0o600 })
+    await fs.rename(tempPath, filePath)
+    await fs.chmod(filePath, 0o600).catch(() => undefined)
+    const verifiedAt = verified.ok ? nowIso() : undefined
+    const record: BackupRecord = {
+      id: backupId,
+      resourceId: resource.id,
+      createdAt,
+      sizeBytes: data.length,
+      sha256,
+      verified: verified.ok,
+      kind,
+      ...(verifiedAt ? { verifiedAt } : {}),
+      ...(verified.ok ? {} : { verifyError: verified.error ?? 'Restore verification failed.' }),
+      ...(verified.tableCount !== undefined ? { tableCount: verified.tableCount } : {})
+    }
+    const manifest = await readBackupManifest(resource.id)
+    manifest.backups = sortBackupRecords([record, ...manifest.backups])
+    await writeBackupManifest(resource.id, manifest)
+    return { ok: true, backup: toBackupInfo(record) }
+  } finally {
+    await removeRemoteFile(resource.deviceId, remotePath)
+  }
+}
+
+export async function listDatabaseBackups(resourceId: string): Promise<DatabaseBackupListResult> {
+  const { resource, error } = await findPostgresResource(resourceId)
+  if (!resource) return { ok: false, backups: [], error: error ?? 'Database resource not found.' }
+  const manifest = await readBackupManifest(resource.id)
+  return { ok: true, backups: manifest.backups.map(toBackupInfo) }
+}
+
+export function createDatabaseBackup(
+  request: DatabaseBackupRequest
+): Promise<DatabaseBackupOperationResult> {
+  return withBackupLock(async () => {
+    const { resource, error } = await findPostgresResource(request?.resourceId ?? '')
+    if (!resource) return { ok: false, error: error ?? 'Database resource not found.' }
+    const created = await createBackupInternal(resource, BACKUP_KIND_MANUAL)
+    if (!created.ok || !created.backup) {
+      return { ok: false, error: created.error ?? 'Unable to create the backup.' }
+    }
+    const manifest = await readBackupManifest(resource.id)
+    return {
+      ok: true,
+      backup: created.backup,
+      backups: manifest.backups.map(toBackupInfo)
+    }
+  })
+}
+
+export function verifyDatabaseBackup(
+  request: DatabaseBackupVerifyRequest
+): Promise<DatabaseBackupOperationResult> {
+  return withBackupLock(async () => {
+    const { resource, error } = await findPostgresResource(request?.resourceId ?? '')
+    if (!resource) return { ok: false, error: error ?? 'Database resource not found.' }
+    const backupId = request?.backupId?.trim() ?? ''
+    if (!BACKUP_ID_PATTERN.test(backupId)) return { ok: false, error: 'Invalid backup identifier.' }
+    const manifest = await readBackupManifest(resource.id)
+    const backup = manifest.backups.find((item) => item.id === backupId)
+    if (!backup) return { ok: false, error: 'The backup was not found.' }
+    const filePath = backupFilePathFor(resource.id, backupId)
+    let data: Buffer
+    try {
+      data = await fs.readFile(filePath)
+    } catch {
+      backup.verified = false
+      backup.verifyError = 'The local backup file is missing.'
+      delete backup.verifiedAt
+      await writeBackupManifest(resource.id, manifest)
+      return {
+        ok: false,
+        backup: toBackupInfo(backup),
+        backups: manifest.backups.map(toBackupInfo),
+        error: backup.verifyError
+      }
+    }
+    const sha256 = createHash('sha256').update(data).digest('hex')
+    if (sha256 !== backup.sha256) {
+      backup.verified = false
+      backup.verifyError = 'The local backup file checksum does not match the recorded checksum.'
+      delete backup.verifiedAt
+      await writeBackupManifest(resource.id, manifest)
+      return {
+        ok: false,
+        backup: toBackupInfo(backup),
+        backups: manifest.backups.map(toBackupInfo),
+        error: backup.verifyError
+      }
+    }
+    const readyError = await ensureBackupContainerReady(resource)
+    if (readyError) return { ok: false, error: readyError }
+    const remoteDirResult = await ensureRemotePrivateDir(resource.deviceId, [
+      '.fleet',
+      'backups',
+      resource.id
+    ])
+    if (!remoteDirResult.ok || !remoteDirResult.dir) {
+      return {
+        ok: false,
+        error: remoteDirResult.error ?? 'Unable to prepare a temporary verification directory.'
+      }
+    }
+    const uploaded = await writeRemoteFileToDir(
+      resource.deviceId,
+      remoteDirResult.dir,
+      `${backupId}.dump`,
+      data
+    )
+    if (!uploaded.ok || !uploaded.path) {
+      return { ok: false, error: uploaded.error ?? 'Unable to upload the backup for verification.' }
+    }
+    try {
+      const verified = await verifyPostgresDumpOnDisposableDatabase(resource, uploaded.path)
+      backup.verified = verified.ok
+      if (verified.ok) {
+        backup.verifiedAt = nowIso()
+        delete backup.verifyError
+      } else {
+        delete backup.verifiedAt
+        backup.verifyError = verified.error ?? 'Restore verification failed.'
+      }
+      if (verified.tableCount !== undefined) backup.tableCount = verified.tableCount
+      await writeBackupManifest(resource.id, manifest)
+      return {
+        ok: verified.ok,
+        backup: toBackupInfo(backup),
+        backups: manifest.backups.map(toBackupInfo),
+        ...(verified.ok ? {} : { error: backup.verifyError })
+      }
+    } finally {
+      await removeRemoteFile(resource.deviceId, uploaded.path)
+    }
+  })
+}
+
+export function restoreDatabaseBackup(
+  request: DatabaseBackupRestoreRequest
+): Promise<DatabaseBackupOperationResult> {
+  return withBackupLock(async () => {
+    const { resource, error } = await findPostgresResource(request?.resourceId ?? '')
+    if (!resource) return { ok: false, error: error ?? 'Database resource not found.' }
+    const backupId = request?.backupId?.trim() ?? ''
+    if (!BACKUP_ID_PATTERN.test(backupId)) return { ok: false, error: 'Invalid backup identifier.' }
+    if (
+      request?.confirmed !== true ||
+      typeof request.confirmName !== 'string' ||
+      request.confirmName.trim() !== resource.name
+    ) {
+      return {
+        ok: false,
+        error: `Restoring a backup replaces the current database. Type the exact resource name “${resource.name}” to confirm.`
+      }
+    }
+    const manifest = await readBackupManifest(resource.id)
+    const backup = manifest.backups.find((item) => item.id === backupId)
+    if (!backup) return { ok: false, error: 'The backup was not found.' }
+    if (!backup.verified) {
+      return {
+        ok: false,
+        error: 'This backup has not passed restore verification. Verify it before restoring.'
+      }
+    }
+    const credentials = decryptCredentials(resource)
+    if (!credentials) {
+      return { ok: false, error: 'The database credentials could not be decrypted.' }
+    }
+    const filePath = backupFilePathFor(resource.id, backupId)
+    let data: Buffer
+    try {
+      data = await fs.readFile(filePath)
+    } catch {
+      return { ok: false, error: 'The local backup file is missing.' }
+    }
+    const sha256 = createHash('sha256').update(data).digest('hex')
+    if (sha256 !== backup.sha256) {
+      return {
+        ok: false,
+        error: 'The local backup file checksum does not match the recorded checksum; refusing to restore.'
+      }
+    }
+    const readyError = await ensureBackupContainerReady(resource)
+    if (readyError) return { ok: false, error: readyError }
+
+    const safety = await createBackupInternal(resource, BACKUP_KIND_PRE_RESTORE)
+    if (!safety.ok || !safety.backup) {
+      return {
+        ok: false,
+        error: `Unable to create a pre-restore safety backup, so the restore was not started: ${
+          safety.error ?? 'unknown error'
+        }`
+      }
+    }
+
+    const remoteDirResult = await ensureRemotePrivateDir(resource.deviceId, [
+      '.fleet',
+      'backups',
+      resource.id
+    ])
+    if (!remoteDirResult.ok || !remoteDirResult.dir) {
+      return {
+        ok: false,
+        error: remoteDirResult.error ?? 'Unable to prepare a temporary restore directory.'
+      }
+    }
+    const uploaded = await writeRemoteFileToDir(
+      resource.deviceId,
+      remoteDirResult.dir,
+      `${backupId}.restore.dump`,
+      data
+    )
+    if (!uploaded.ok || !uploaded.path) {
+      return { ok: false, error: uploaded.error ?? 'Unable to upload the backup for restore.' }
+    }
+
+    try {
+      const terminated = await execDocker(
+        resource.deviceId,
+        [
+          'exec',
+          resource.containerName,
+          'psql',
+          '-U',
+          resource.postgres!.username,
+          '-d',
+          'postgres',
+          '-X',
+          '-tAc',
+          `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${escapeSqlLiteral(
+            resource.postgres!.database
+          )}' AND pid <> pg_backend_pid()`
+        ],
+        30_000
+      )
+      if (!terminated.ok || terminated.code !== 0) {
+        const detail = [terminated.stderr?.trim(), terminated.error?.trim()]
+          .filter(Boolean)
+          .join('\n')
+        return {
+          ok: false,
+          error: `Unable to disconnect clients before restore: ${detail || 'psql failed'}`
+        }
+      }
+      const dropped = await dropPostgresDatabase(resource, resource.postgres!.database)
+      if (!dropped.ok) {
+        return { ok: false, error: dropped.error ?? 'Unable to replace the database before restore.' }
+      }
+      const created = await createPostgresDatabase(resource, resource.postgres!.database)
+      if (!created.ok) {
+        return {
+          ok: false,
+          error: `Restore failed after dropping the database (${
+            created.error ?? 'create failed'
+          }). Safety backup “${safety.backup.id}” is available to recover.`
+        }
+      }
+      const restored = await restorePostgresFromRemoteFile(
+        resource,
+        resource.postgres!.database,
+        uploaded.path
+      )
+      if (!restored.ok) {
+        return {
+          ok: false,
+          error: `Restore failed (${restored.error ?? 'pg_restore failed'}). Safety backup “${
+            safety.backup.id
+          }” is available to recover.`
+        }
+      }
+      const grants = await initializePostgresAppRole(resource, credentials)
+      if (!grants.ok) {
+        return {
+          ok: false,
+          error: `Backup restored, but application role grants failed (${
+            grants.error ?? 'unknown error'
+          }). Safety backup “${safety.backup.id}” is available.`
+        }
+      }
+      const verified = await verifyPostgresConnection(resource, credentials)
+      if (!verified.ok) {
+        return {
+          ok: false,
+          error: `Backup restored, but application connectivity verification failed (${
+            verified.error ?? 'unknown error'
+          }).`
+        }
+      }
+      const latestManifest = await readBackupManifest(resource.id)
+      const latestBackup =
+        latestManifest.backups.find((item) => item.id === backup.id) ?? backup
+      latestBackup.lastRestoredAt = nowIso()
+      await writeBackupManifest(resource.id, latestManifest)
+      resource.lastError = undefined
+      await saveResourceRecord(resource)
+      return {
+        ok: true,
+        backup: toBackupInfo(latestBackup),
+        backups: latestManifest.backups.map(toBackupInfo)
+      }
+    } finally {
+      await removeRemoteFile(resource.deviceId, uploaded.path)
+    }
+  })
+}
+
+export function deleteDatabaseBackup(
+  request: DatabaseBackupDeleteRequest
+): Promise<DatabaseBackupOperationResult> {
+  return withBackupLock(async () => {
+    const resourceId = request?.resourceId?.trim() ?? ''
+    const backupId = request?.backupId?.trim() ?? ''
+    if (!BACKUP_RESOURCE_ID_PATTERN.test(resourceId) || !BACKUP_ID_PATTERN.test(backupId)) {
+      return { ok: false, error: 'Invalid backup request.' }
+    }
+    if (request?.confirmed !== true) {
+      return { ok: false, error: 'Deleting a backup requires confirmation.' }
+    }
+    const manifest = await readBackupManifest(resourceId)
+    const backup = manifest.backups.find((item) => item.id === backupId)
+    if (!backup) return { ok: false, error: 'The backup was not found.' }
+    await fs.rm(backupFilePathFor(resourceId, backupId), { force: true }).catch(() => undefined)
+    manifest.backups = manifest.backups.filter((item) => item.id !== backupId)
+    await writeBackupManifest(resourceId, manifest)
+    return { ok: true, backups: manifest.backups.map(toBackupInfo) }
+  })
 }
 
 // S3-compatible object storage API -----------------------------------------

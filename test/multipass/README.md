@@ -344,6 +344,43 @@ ssh -i ~/.ssh/fleet_multipass_ed25519 fleet@192.168.252.2 \
      and secret directory are removed. Verify `docker ps -a`, `docker volume ls`
      and `~/.fleet/secrets` no longer show the resource.
 
+### Logical backups and verified restore
+
+1. With a database running and a table containing rows (`items` from above):
+   - Open **Backups** on the database card and click **Create backup**.
+   - Confirm the new entry shows `Verified`, a size, SHA-256 prefix and object
+     count. Fleet ran `pg_dump --format=custom` inside the container, stored the
+     dump locally under Fleet's application data (`backups/<resource-id>/` with
+     mode 0600), and verified recovery by restoring it with `pg_restore` into a
+     disposable database (`fleet_verify_<random>`), comparing object counts and
+     dropping the disposable database afterward.
+   - On the VM, confirm no temporary dump or verification database remains:
+     ```bash
+     ssh -i ~/.ssh/fleet_multipass_ed25519 fleet@192.168.252.2 \
+       'ls -la ~/.fleet/backups/*/ 2>/dev/null || true; docker exec fleet-db-app-db psql -U fleet_admin -d postgres -tAc "SELECT datname FROM pg_database WHERE datname LIKE '\''fleet_verify_%'\''"'
+     ```
+     The verification query must return no rows.
+2. Modify the database after the backup (for example insert a second row), then
+   restore:
+   - Click **Restore** on the backup, type a wrong resource name → rejected
+     inline with `Type “…” exactly to confirm the restore.`
+   - Type the exact resource name and click **Restore backup**.
+   - Confirm a new `pre-restore safety` backup appears in the list, the selected
+     backup shows `restored …`, the current database contains only the original
+     rows, and the SQL console still works with the restricted `fleet_app` role.
+   - Restore the `pre-restore safety` backup and confirm the later row returns,
+     proving the safety backup is usable.
+3. Integrity and deletion:
+   - Corrupt a local backup file on the Mac (for example flip a byte in
+     `~/Library/Application Support/Fleet/backups/<resource-id>/<backup-id>.dump`)
+     and click **Verify**: it must fail with
+     `The local backup file checksum does not match the recorded checksum.`
+     and show `Unverified`; **Restore** must be disabled/refused.
+   - Click **Delete backup** and confirm: the file and manifest entry are removed
+     and the `Backups (N)` count decreases.
+   - Click **Delete data** for the database: in addition to the container, volume
+     and secrets, Fleet removes the local `backups/<resource-id>/` directory.
+
 ### Object storage
 
 1. Open **Storage**:

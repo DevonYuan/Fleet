@@ -865,6 +865,55 @@ export interface PostgresSqlResult {
   error?: string
 }
 
+export interface DatabaseBackupInfo {
+  id: string
+  resourceId: string
+  createdAt: string
+  sizeBytes: number
+  sha256: string
+  verified: boolean
+  verifiedAt?: string
+  verifyError?: string
+  kind: 'manual' | 'pre-restore'
+  lastRestoredAt?: string
+  tableCount?: number
+}
+
+export interface DatabaseBackupListResult {
+  ok: boolean
+  backups: DatabaseBackupInfo[]
+  error?: string
+}
+
+export interface DatabaseBackupRequest {
+  resourceId: string
+}
+
+export interface DatabaseBackupVerifyRequest {
+  resourceId: string
+  backupId: string
+}
+
+export interface DatabaseBackupRestoreRequest {
+  resourceId: string
+  backupId: string
+  confirmed: boolean
+  confirmName: string
+}
+
+export interface DatabaseBackupDeleteRequest {
+  resourceId: string
+  backupId: string
+  confirmed: boolean
+}
+
+export interface DatabaseBackupOperationResult {
+  ok: boolean
+  backup?: DatabaseBackupInfo
+  backups?: DatabaseBackupInfo[]
+  error?: string
+}
+
 export interface S3BucketInfo {
   name: string
   createdAt?: string
