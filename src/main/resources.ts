@@ -39,6 +39,8 @@ import {
 } from './docker'
 import { getDeviceStatus } from './device-connections'
 import { getPairedDeviceById } from './paired-devices'
+import { checkResourcePolicies } from './policies'
+import { logActivity } from './activity'
 import { openTunnel } from './ssh-tunnels'
 
 const RESOURCE_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/
@@ -752,6 +754,30 @@ async function createResource(
     if (!device) return { ok: false, error: 'The selected device is no longer paired.' }
     const dockerError = await ensureDeviceDocker(deviceId)
     if (dockerError) return { ok: false, error: dockerError }
+
+    const totalMemoryMb =
+      typeof device.totalMemGb === 'number' && device.totalMemGb > 0
+        ? Math.round(device.totalMemGb * 1024)
+        : undefined
+    const policyCheck = await checkResourcePolicies({
+      deviceId,
+      appliesTo: kind === 'postgres' ? 'databases' : 'storage',
+      cpus,
+      memoryMb,
+      cores: typeof device.cores === 'number' ? device.cores : undefined,
+      totalMemoryMb
+    })
+    if (!policyCheck.ok) {
+      const message = policyCheck.error ?? 'Policies do not allow this resource on the selected device.'
+      await logActivity({
+        category: 'policy',
+        level: 'warning',
+        title: 'Resource provisioning blocked by policy',
+        detail: message,
+        related: { deviceId, resourceName: name }
+      })
+      return { ok: false, error: message }
+    }
 
     const store = await readStore()
     if (store.resources.some((item) => item.name.toLowerCase() === name.toLowerCase())) {

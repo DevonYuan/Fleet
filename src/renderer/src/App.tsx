@@ -6,6 +6,7 @@ import { ErrorBoundary } from './components/ErrorBoundary'
 import { JetHome } from './components/JetHome'
 import { NetworksView } from './components/NetworksView'
 import { ProjectsView } from './components/ProjectsView'
+import { SettingsView } from './components/SettingsView'
 import { StorageView } from './components/StorageView'
 import { WorkloadsView } from './components/WorkloadsView'
 
@@ -31,66 +32,8 @@ const navItems: { id: Section; label: string }[] = [
   { id: 'projects', label: 'Projects' }
 ]
 
-const sectionCopy: Record<Section, { title: string; description: string; icon: string }> = {
-  home: {
-    title: 'Your fleet, on standby.',
-    description:
-      'Fleet turns the computers you already own into your own personal cloud. Pair a device, then provision containers, databases and storage on it.',
-    icon: '◎'
-  },
-  devices: {
-    title: 'Devices',
-    description:
-      'Connect your other computers over SSH. Containers, databases and buckets run on the devices in your fleet.',
-    icon: '⬡'
-  },
-  containers: {
-    title: 'Containers',
-    description:
-      'Run Docker images, Dockerfiles and Compose projects on any connected computer. Localhost URLs are handled for you.',
-    icon: '▣'
-  },
-  networks: {
-    title: 'Networks',
-    description:
-      'Connect containers across devices with encrypted Docker Swarm overlay networks and service discovery.',
-    icon: '⇄'
-  },
-  workloads: {
-    title: 'Workloads',
-    description:
-      'Schedule services across devices with dependency ordering, resource reservations, health checks and reconciliation.',
-    icon: '◉'
-  },
-  databases: {
-    title: 'Databases',
-    description:
-      'Provision PostgreSQL with persistent volumes, connection details and a built-in SQL interface.',
-    icon: '◈'
-  },
-  storage: {
-    title: 'Storage',
-    description:
-      'Create S3-compatible buckets on your spare disks. Browse, upload and download files from Fleet or from your apps.',
-    icon: '▤'
-  },
-  projects: {
-    title: 'Projects',
-    description:
-      'Group related services, databases and buckets into one application and deploy them together.',
-    icon: '◫'
-  },
-  settings: {
-    title: 'Settings',
-    description:
-      'Manage paired devices, infrastructure policies, automation history and optional local AI.',
-    icon: '⚙'
-  }
-}
-
 export default function App(): React.JSX.Element {
   const [section, setSection] = useState<Section>('home')
-  const current = sectionCopy[section]
 
   return (
     <div className="shell">
@@ -146,14 +89,7 @@ export default function App(): React.JSX.Element {
           ) : section === 'projects' ? (
             <ProjectsView />
           ) : (
-            <section className="panel" key={section}>
-              <div className="panel-icon" aria-hidden="true">
-                {current.icon}
-              </div>
-              <h1>{current.title}</h1>
-              <p>{current.description}</p>
-              <div className="placeholder">Coming soon in a future milestone.</div>
-            </section>
+            <SettingsView />
           )}
         </ErrorBoundary>
       </main>

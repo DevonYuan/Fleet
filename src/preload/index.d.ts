@@ -1,4 +1,10 @@
 import type {
+  ActivityListResult,
+  AiConfigResult,
+  AiModelListResult,
+  AiSaveConfigRequest,
+  AiTestRequest,
+  AiTestResult,
   AppInfo,
   ComposeProject,
   ComposeProjectDeployRequest,
@@ -10,6 +16,7 @@ import type {
   ContainerPortPublishRequest,
   ContainerPortPublishResult,
   ContainerStats,
+  CreatePolicyRequest,
   DeviceConnectionStatus,
   DeviceExecOptions,
   DeviceSnapshot,
@@ -27,6 +34,10 @@ import type {
   OverlayNetworkRemoveResult,
   PairedDevice,
   PairedDeviceRemovalResult,
+  PoliciesOverviewResult,
+  PolicyOperationResult,
+  PolicyTranslationRequest,
+  PolicyTranslationResult,
   PostgresSqlRequest,
   PostgresSqlResult,
   ProjectActionRequest,
@@ -74,9 +85,12 @@ import type {
   SwarmNodeRemoveResult,
   TunnelCloseResult,
   TunnelOpenResult,
+  UpdatePolicyRequest,
   WorkloadActionRequest,
   WorkloadCreateRequest,
   WorkloadCreateResult,
+  WorkloadDiagnosisRequest,
+  WorkloadDiagnosisResult,
   WorkloadOperationResult,
   WorkloadUpdatedEvent,
   WorkloadsOverviewResult
@@ -199,6 +213,19 @@ declare global {
       getS3Object: (request: S3GetObjectRequest) => Promise<S3GetObjectResult>
       saveS3Object: (request: S3GetObjectRequest) => Promise<S3SaveObjectResult>
       deleteS3Object: (request: S3DeleteObjectRequest) => Promise<S3OperationResult>
+      getPoliciesOverview: () => Promise<PoliciesOverviewResult>
+      createPolicy: (request: CreatePolicyRequest) => Promise<PolicyOperationResult>
+      updatePolicy: (request: UpdatePolicyRequest) => Promise<PolicyOperationResult>
+      deletePolicy: (id: string) => Promise<PolicyOperationResult>
+      translatePolicy: (request: PolicyTranslationRequest) => Promise<PolicyTranslationResult>
+      getAiConfig: () => Promise<AiConfigResult>
+      saveAiConfig: (request: AiSaveConfigRequest) => Promise<AiConfigResult>
+      listAiModels: (endpoint?: string) => Promise<AiModelListResult>
+      testAiConnection: (request?: AiTestRequest) => Promise<AiTestResult>
+      diagnoseWorkloadService: (
+        request: WorkloadDiagnosisRequest
+      ) => Promise<WorkloadDiagnosisResult>
+      listActivity: (limit?: number) => Promise<ActivityListResult>
     }
   }
 }

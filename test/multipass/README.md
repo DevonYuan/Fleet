@@ -1,10 +1,11 @@
 # Multipass test devices
 
-Runs Ubuntu VMs on the Mac with Multipass so Phase 1–6 can be tested locally
+Runs Ubuntu VMs on the Mac with Multipass so Phases 1–7 can be tested locally
 without second physical computers. The VMs are the "remote" Linux hosts: Fleet
 connects to them over SSH exactly as it would to real devices. Phase 4 uses two
-VMs (`fleet-ubuntu` as Swarm manager, `fleet-worker` as Swarm worker); Phases 5
-and 6 use the same two VMs for cross-device workloads and managed resources.
+VMs (`fleet-ubuntu` as Swarm manager, `fleet-worker` as Swarm worker); Phases 5–7
+use the same two VMs for cross-device workloads, managed resources, policy
+enforcement and AI-assisted diagnostics.
 
 ## Requirements
 
@@ -317,6 +318,104 @@ The SQL query should return `alpha`, and `mc` should list `test-bucket`.
      inline; typing the exact resource name deletes the container and persistent
      volume. Repeat for the database; verify `docker ps -a` and
      `docker volume ls` no longer show the `fleet-db-*`/`fleet-s3-*` resources.
+
+## Phase 7 verification (policies and optional local AI)
+
+Prerequisites: both VMs are paired/connected, and `redis:7-alpine` is available
+on `fleet-ubuntu`. All policy and diagnosis steps work with AI disabled; only
+the drafting and diagnosis sections need an AI runtime.
+
+### Policies (AI disabled)
+
+1. Open **Settings**. Confirm **Local AI** shows **Disabled** and **Translate with
+   AI** is disabled.
+2. Under **Policies**, create a `reserve-resources` policy on `fleet-worker`
+   (for example 512 MB memory), a `prefer-device` policy preferring
+   `fleet-ubuntu` for workloads, and a `restart-limit` policy (for example 3
+   restarts / 5 minutes fleet-wide). Confirm each row shows its summary and an
+   effect badge (`constraint` or `preference`).
+3. Validation and conflicts:
+   - A policy name starting with a space or containing `!` is rejected.
+   - A device filter with no device selected is rejected.
+   - Create an allow-only policy for `fleet-ubuntu` on workloads, then try a deny
+     policy for `fleet-ubuntu` on workloads: it must fail with a
+     `Policy conflict: …` message and no policy is added.
+   - Disable the allow-only policy, create the deny policy, then try to
+     re-enable the allow-only policy: enabling is rejected with the same
+     conflict explanation.
+4. Workload enforcement (Workloads view, using `redis:7-alpine`):
+   - With the prefer-device policy active, deploy a workload without placement;
+     the chosen service row and **Why …?** explanation must include
+     `Preferred by policy “…” (+0.25).` and place it on `fleet-ubuntu`.
+   - Create a reserve policy leaving only 150 MB unreserved on `fleet-worker`,
+     then deploy a service pinned to `fleet-worker` needing 500 MB. Deployment
+     fails with `Only 150 MB of memory is unreserved; … Policy “…” reserves … MB
+     memory.`
+   - Deny `fleet-worker` for workloads and deploy a service pinned to it:
+     placement fails with `Prohibited by policy: Denied by policy “…”.` Trying to
+     also deny `fleet-ubuntu` is rejected with `… leave no device eligible for
+     workloads`.
+   - Delete the intermediate device-filter/reserve policies.
+5. Restart limits: create a fleet `restart-limit` policy with max restarts `0`
+   and window `5`, plus a device-scoped policy on `fleet-ubuntu` with max
+   restarts `2` / window `7`. Deploy a `redis:7-alpine` workload with restart
+   policy **Never**, then stop its container externally:
+   `ssh … 'docker stop fleet-<workload>-<service>'`. Within ~15 seconds the
+   reconciler marks the service failed with `Restart limit reached for “<service>”
+   (0 attempts within 7 minutes). Policy: “<fleet policy>”, “<device policy>”.
+   Use Start or Reconcile manually.` and the container stays `exited`.
+6. Database/storage policy: create a device-filter deny policy for
+   `fleet-ubuntu` on `databases`, then try **Create PostgreSQL database** on
+   `fleet-ubuntu`. Creation is rejected with `The selected device is prohibited
+   by policy: Denied by policy “…”.` (Storage behaves the same when the filter
+   applies to storage.)
+7. Cleanup: delete the test policies and workloads.
+
+### Optional local AI
+
+Start an Ollama-compatible runtime on the Mac, for example:
+
+```bash
+ollama serve
+ollama pull qwen2.5:1.5b
+```
+
+(Any runtime exposing `GET /api/tags` and `POST /api/chat` works. During
+automated verification a small Node mock server emulating those endpoints was
+used; endpoint URL validation, model detection, translation flows and diagnosis
+validation behave identically.)
+
+1. In **Settings → Local AI**, keep the default endpoint
+   `http://127.0.0.1:11434`, tick **Enable local AI assistance** and click
+   **Save AI settings** without a model: rejected with `Choose or enter a model
+   before enabling local AI assistance.`
+2. Click **Detect models** → `Found N models: …` and the first model is
+   selected; choose another from the detected list if desired. Click **Test
+   connection** → `Connected to “<model>” at http://127.0.0.1:11434 (<n> ms).
+   Structured output validated.` Save to enable.
+3. Policy drafting: type a request such as `Keep at least 256 MB free on
+   fleet-worker` and click **Translate with AI**. A draft card appears marked
+   `Draft policy (not saved yet)` with a summary; no policy is added until you
+   click **Save draft policy**. An ambiguous request (`Make things faster`)
+   should show clarification questions instead. A draft conflicting with an
+   existing policy shows `This draft conflicts with existing policies: …` and
+   disables Save.
+4. Diagnosis: open **Workloads**, click **Diagnose** on a running service. The
+   card shows `AI recommendation (not applied)` with severity, diagnosis,
+   evidence, suggested action (with resize parameters when applicable),
+   confidence and `Recommendation only — Fleet did not apply any action.` No
+   container state changes until you use the normal workload actions.
+5. Redaction check: deploy a service whose command logs a fake secret and exits,
+   for example `sh -c 'echo "password=hunter2 Authorization: Bearer
+   tok_abc123"; exec sleep 900'`. `docker logs` on the VM still shows the
+   original text, while the diagnosis request recorded by a mock runtime shows
+   `password=[REDACTED] Authorization: Bearer [REDACTED]` and only the last lines
+   of logs.
+6. Disable local AI again in settings; confirm **Diagnose** then reports `Local
+   AI assistance is disabled. Enable it in Settings before using AI features.`
+7. Review **Activity history** in Settings: policy creates/updates/deletes,
+   policy-blocked deployments and provisioning, AI settings changes, generated
+   drafts and diagnosis recommendations are listed newest first.
 
 ## Teardown
 

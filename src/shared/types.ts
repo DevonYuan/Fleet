@@ -926,3 +926,201 @@ export interface S3OperationResult {
   ok: boolean
   error?: string
 }
+
+export type PolicyScope = { level: 'fleet' } | { level: 'device'; deviceId: string }
+export type PolicyAppliesTo = 'all' | 'workloads' | 'databases' | 'storage'
+export type PolicyKind =
+  | 'reserve-resources'
+  | 'device-filter'
+  | 'prefer-device'
+  | 'restart-limit'
+export type PolicyEffect = 'constraint' | 'preference'
+
+export interface PolicyMeta {
+  id: string
+  name: string
+  description?: string
+  enabled: boolean
+  createdAt: string
+  updatedAt: string
+}
+
+export interface ReserveResourcesPolicy extends PolicyMeta {
+  kind: 'reserve-resources'
+  effect: 'constraint'
+  scope: { level: 'device'; deviceId: string }
+  memoryReserveMb: number
+  cpuReserve?: number
+}
+
+export interface DeviceFilterPolicy extends PolicyMeta {
+  kind: 'device-filter'
+  effect: 'constraint'
+  scope: { level: 'fleet' }
+  mode: 'allow' | 'deny'
+  appliesTo: PolicyAppliesTo
+  deviceIds: string[]
+}
+
+export interface PreferDevicePolicy extends PolicyMeta {
+  kind: 'prefer-device'
+  effect: 'preference'
+  scope: { level: 'fleet' }
+  appliesTo: PolicyAppliesTo
+  deviceIds: string[]
+  bonus?: number
+}
+
+export interface RestartLimitPolicy extends PolicyMeta {
+  kind: 'restart-limit'
+  effect: 'constraint'
+  scope: PolicyScope
+  maxRestarts: number
+  windowMinutes: number
+}
+
+export type Policy =
+  | ReserveResourcesPolicy
+  | DeviceFilterPolicy
+  | PreferDevicePolicy
+  | RestartLimitPolicy
+
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never
+
+export type PolicyInput = DistributiveOmit<Policy, 'id' | 'createdAt' | 'updatedAt'>
+
+export interface PolicyConflict {
+  policyIds: string[]
+  message: string
+  appliesTo?: PolicyAppliesTo
+}
+
+export interface PoliciesOverviewResult {
+  ok: boolean
+  policies: Policy[]
+  conflicts: PolicyConflict[]
+  error?: string
+}
+
+export interface CreatePolicyRequest {
+  input: PolicyInput
+}
+
+export interface UpdatePolicyRequest {
+  id: string
+  enabled?: boolean
+  input?: PolicyInput
+}
+
+export interface PolicyOperationResult {
+  ok: boolean
+  policy?: Policy
+  policies?: Policy[]
+  conflicts?: PolicyConflict[]
+  error?: string
+}
+
+export interface AiConfig {
+  enabled: boolean
+  endpoint: string
+  model: string
+  timeoutSeconds?: number
+  updatedAt?: string
+}
+
+export interface AiConfigView extends AiConfig {
+  configured: boolean
+}
+
+export interface AiConfigResult {
+  ok: boolean
+  config?: AiConfigView
+  error?: string
+}
+
+export interface AiSaveConfigRequest {
+  enabled: boolean
+  endpoint?: string
+  model?: string
+  timeoutSeconds?: number
+}
+
+export interface AiModelListResult {
+  ok: boolean
+  models: string[]
+  error?: string
+}
+
+export interface AiTestRequest {
+  endpoint?: string
+  model?: string
+  timeoutSeconds?: number
+}
+
+export interface AiTestResult {
+  ok: boolean
+  message: string
+  latencyMs?: number
+  error?: string
+}
+
+export interface PolicyTranslationRequest {
+  text: string
+}
+
+export interface PolicyTranslationResult {
+  ok: boolean
+  status?: 'ok' | 'needs-clarification'
+  draft?: PolicyInput
+  explanation?: string
+  questions?: string[]
+  validationMessage?: string
+  latencyMs?: number
+  model?: string
+  error?: string
+}
+
+export type AiRecommendedAction = 'restart' | 'resize' | 'recreate' | 'notify' | 'none'
+
+export interface AiDiagnosisRecommendation {
+  diagnosis: string
+  severity: 'info' | 'warning' | 'error'
+  recommendedAction: AiRecommendedAction
+  parameters?: { cpus?: number; memoryMb?: number }
+  confidence?: number
+  evidence: string[]
+  needsApproval: boolean
+}
+
+export interface WorkloadDiagnosisRequest {
+  workloadId: string
+  serviceName: string
+}
+
+export interface WorkloadDiagnosisResult {
+  ok: boolean
+  recommendation?: AiDiagnosisRecommendation
+  latencyMs?: number
+  model?: string
+  note?: string
+  error?: string
+}
+
+export type ActivityCategory = 'policy' | 'ai' | 'recovery' | 'deployment'
+export type ActivityLevel = 'info' | 'warning' | 'error'
+
+export interface ActivityEntry {
+  id: string
+  at: string
+  category: ActivityCategory
+  level: ActivityLevel
+  title: string
+  detail?: string
+  related?: Record<string, string>
+}
+
+export interface ActivityListResult {
+  ok: boolean
+  entries: ActivityEntry[]
+  error?: string
+}

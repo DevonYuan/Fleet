@@ -34,8 +34,14 @@ import {
   execDocker,
   getDockerEnvironment
 } from './docker'
+import { logActivity } from './activity'
 import { getDeviceStatus } from './device-connections'
 import { getPairedDeviceById, listPairedDevices } from './paired-devices'
+import {
+  evaluateDevicePolicies,
+  getEffectiveRestartLimit,
+  getPolicyConflicts
+} from './policies'
 
 const WORKLOAD_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,79}$/
 const SERVICE_NAME_PATTERN = /^[a-z0-9][a-z0-9_.-]{0,39}$/
@@ -50,8 +56,6 @@ const RESTART_POLICIES = new Set(['no', 'on-failure', 'unless-stopped', 'always'
 const SUPPORTED_ARCHES = new Set(['amd64', 'arm64', 'armv7'])
 
 const MAX_SERVICES = 32
-const MAX_RESTARTS = 3
-const RESTART_WINDOW_MS = 10 * 60 * 1000
 const READY_TIMEOUT_MS = 90_000
 const RECONCILE_READY_TIMEOUT_MS = 30_000
 const READY_POLL_MS = 1000
@@ -85,6 +89,11 @@ interface DeviceCapacity {
   reservedMemoryMb: number
   availableCpus?: number
   availableMemoryMb?: number
+  policyAllowed: boolean
+  policyProhibitionReasons: string[]
+  policyReserveNotes: string[]
+  preferenceBonus: number
+  preferenceNotes: string[]
 }
 
 interface RuntimeState {
@@ -669,12 +678,18 @@ async function buildDeviceCapacities(
       dockerAvailable = environment.state === 'available' && environment.dockerAvailable
     }
     const reservation = reservations.get(device.id) ?? { cpus: 0, memoryMb: 0 }
+    const policyEvaluation = await evaluateDevicePolicies({
+      deviceId: device.id,
+      appliesTo: 'workloads'
+    })
+    const reservedCpus = reservation.cpus + policyEvaluation.reservedCpus
+    const reservedMemoryMb = reservation.memoryMb + policyEvaluation.reservedMemoryMb
     const cores = typeof device.cores === 'number' && device.cores > 0 ? device.cores : undefined
     const totalMemoryMb = memoryGbToMb(device.totalMemGb)
     const freeMemoryMb = memoryGbToMb(device.freeMemGb)
-    const availableCpus = cores !== undefined ? Math.max(0, cores - reservation.cpus) : undefined
+    const availableCpus = cores !== undefined ? Math.max(0, cores - reservedCpus) : undefined
     const availableMemoryMb =
-      totalMemoryMb !== undefined ? Math.max(0, totalMemoryMb - reservation.memoryMb) : undefined
+      totalMemoryMb !== undefined ? Math.max(0, totalMemoryMb - reservedMemoryMb) : undefined
     results.push({
       device,
       connected,
@@ -685,16 +700,25 @@ async function buildDeviceCapacities(
       cores,
       totalMemoryMb,
       freeMemoryMb,
-      reservedCpus: reservation.cpus,
-      reservedMemoryMb: reservation.memoryMb,
+      reservedCpus,
+      reservedMemoryMb,
       availableCpus,
-      availableMemoryMb
+      availableMemoryMb,
+      policyAllowed: policyEvaluation.allowed,
+      policyProhibitionReasons: policyEvaluation.prohibitionReasons,
+      policyReserveNotes: policyEvaluation.reserveNotes,
+      preferenceBonus: policyEvaluation.preferenceBonus,
+      preferenceNotes: policyEvaluation.preferenceNotes
     })
   }
   results.sort(
     (a, b) => a.device.name.localeCompare(b.device.name) || a.device.id.localeCompare(b.device.id)
   )
   return results
+}
+
+function totalRankScore(capacity: DeviceCapacity): number {
+  return Number((capacityScore(capacity) + capacity.preferenceBonus).toFixed(4))
 }
 
 function capacityScore(capacity: DeviceCapacity): number {
@@ -726,6 +750,14 @@ async function scheduleService(
   const stateful = isStateful(service)
   const pinnedExisting = stateful && existing?.deviceId ? existing.deviceId : undefined
   const requestedPlacement = service.placementDeviceId?.trim() || undefined
+
+  const policyConflicts = await getPolicyConflicts('workloads')
+  if (policyConflicts.length > 0) {
+    const error = `Policy conflict: ${policyConflicts
+      .map((conflict) => conflict.message)
+      .join(' ')}`
+    return { ok: false, decision: { reason: error, candidates: [], decidedAt }, error }
+  }
 
   if (pinnedExisting && requestedPlacement && requestedPlacement !== pinnedExisting) {
     const error = `Stateful service “${service.name}” is pinned to its current host and cannot be moved to another device.`
@@ -792,13 +824,24 @@ async function scheduleService(
       }
     }
 
+    if (eligibleCandidate && !capacity.policyAllowed) {
+      eligibleCandidate = false
+      reason = `Prohibited by policy: ${capacity.policyProhibitionReasons.join(' ')}`
+    }
+
     if (eligibleCandidate && service.cpus !== undefined) {
       if (capacity.cores === undefined || capacity.availableCpus === undefined) {
         eligibleCandidate = false
         reason = 'CPU capacity is unknown.'
       } else if (capacity.availableCpus + 1e-9 < service.cpus) {
         eligibleCandidate = false
-        reason = `Only ${formatNumber(capacity.availableCpus)} CPUs are unreserved; ${service.name} needs ${service.cpus}.`
+        reason = `Only ${formatNumber(capacity.availableCpus)} CPUs are unreserved; ${
+          service.name
+        } needs ${service.cpus}.${
+          capacity.policyReserveNotes.length > 0
+            ? ` ${capacity.policyReserveNotes.join(' ')}`
+            : ''
+        }`
       }
     }
     if (eligibleCandidate && service.memoryMb !== undefined) {
@@ -807,7 +850,13 @@ async function scheduleService(
         reason = 'Memory capacity is unknown.'
       } else if (capacity.availableMemoryMb < service.memoryMb) {
         eligibleCandidate = false
-        reason = `Only ${capacity.availableMemoryMb} MB of memory is unreserved; ${service.name} needs ${service.memoryMb} MB.`
+        reason = `Only ${capacity.availableMemoryMb} MB of memory is unreserved; ${
+          service.name
+        } needs ${service.memoryMb} MB.${
+          capacity.policyReserveNotes.length > 0
+            ? ` ${capacity.policyReserveNotes.join(' ')}`
+            : ''
+        }`
       }
     }
     if (eligibleCandidate && requiresSwarm) {
@@ -827,7 +876,7 @@ async function scheduleService(
     }
 
     if (eligibleCandidate) {
-      rankScore = capacityScore(capacity)
+      rankScore = totalRankScore(capacity)
       const cpuText =
         capacity.cores !== undefined && capacity.availableCpus !== undefined
           ? `${formatNumber(capacity.availableCpus)}/${capacity.cores} CPUs`
@@ -840,7 +889,10 @@ async function scheduleService(
         typeof capacity.device.freeDiskGb === 'number'
           ? `${capacity.device.freeDiskGb} GB disk free`
           : 'disk unknown'
-      reason = `Eligible — ${cpuText} unreserved, ${memText} unreserved, ${diskText}.`
+      const policyNotes = [...capacity.policyReserveNotes, ...capacity.preferenceNotes]
+      reason = `Eligible — ${cpuText} unreserved, ${memText} unreserved, ${diskText}.${
+        policyNotes.length > 0 ? ` ${policyNotes.join(' ')}` : ''
+      }`
       eligible.push(capacity)
     }
 
@@ -885,7 +937,7 @@ async function scheduleService(
     reason = `Stateful service pinned to ${chosen.device.name}.`
   } else {
     const sorted = [...eligible].sort((a, b) => {
-      const scoreDiff = capacityScore(b) - capacityScore(a)
+      const scoreDiff = totalRankScore(b) - totalRankScore(a)
       if (Math.abs(scoreDiff) > 1e-9) return scoreDiff
       return a.device.name.localeCompare(b.device.name) || a.device.id.localeCompare(b.device.id)
     })
@@ -898,9 +950,11 @@ async function scheduleService(
       chosen.totalMemoryMb !== undefined && chosen.availableMemoryMb !== undefined
         ? `${chosen.availableMemoryMb}/${chosen.totalMemoryMb} MB memory`
         : 'memory unknown'
-    reason = `Selected ${chosen.device.name} with the most unreserved capacity (score ${capacityScore(
+    const preferenceNote =
+      chosen.preferenceNotes.length > 0 ? ` ${chosen.preferenceNotes.join(' ')}` : ''
+    reason = `Selected ${chosen.device.name} with the most unreserved capacity (score ${totalRankScore(
       chosen
-    ).toFixed(2)}: ${cpuSummary}, ${memSummary} unreserved).`
+    ).toFixed(2)}: ${cpuSummary}, ${memSummary} unreserved).${preferenceNote}`
   }
 
   const decision: WorkloadSchedulingDecision = {
@@ -1131,13 +1185,28 @@ async function ensureServiceContainer(
     }
 
     if (!runtime.running || needsUnhealthyRestart) {
+      const restartLimit = await getEffectiveRestartLimit(deviceId)
+      const restartWindowMs = restartLimit.windowMinutes * 60_000
       const withinWindow = state.lastRestartAt
-        ? Date.now() - Date.parse(state.lastRestartAt) < RESTART_WINDOW_MS
+        ? Date.now() - Date.parse(state.lastRestartAt) < restartWindowMs
         : false
       const restartCount = state.restartCount ?? 0
       if (!resetRestart) {
-        if (restartCount >= MAX_RESTARTS && withinWindow) {
-          const error = `Restart limit reached for “${service.name}” (${MAX_RESTARTS} attempts within 10 minutes). Use Start or Reconcile manually.`
+        const blocked =
+          restartLimit.maxRestarts === 0 ||
+          (restartCount >= restartLimit.maxRestarts && withinWindow)
+        if (blocked) {
+          const policyNote =
+            restartLimit.policyNames.length > 0
+              ? ` Policy: ${restartLimit.policyNames
+                  .map((name) => `“${name}”`)
+                  .join(', ')}.`
+              : ''
+          const error = `Restart limit reached for “${service.name}” (${restartLimit.maxRestarts} attempt${
+            restartLimit.maxRestarts === 1 ? '' : 's'
+          } within ${restartLimit.windowMinutes} minute${
+            restartLimit.windowMinutes === 1 ? '' : 's'
+          }).${policyNote} Use Start or Reconcile manually.`
           state.state = 'failed'
           state.health = runtime.health
           state.status = runtime.dockerState
@@ -1550,12 +1619,15 @@ async function reconcileWorkloadInternal(
       state.health = runtime.health === 'none' ? undefined : runtime.health
       state.status = state.health ? `running (${state.health})` : 'running'
       state.lastError = undefined
-      if (
-        state.lastRestartAt &&
-        Date.now() - Date.parse(state.lastRestartAt) >= RESTART_WINDOW_MS
-      ) {
-        state.restartCount = 0
-        state.lastRestartAt = undefined
+      if (state.lastRestartAt) {
+        const restartLimit = await getEffectiveRestartLimit(deviceId)
+        if (
+          Date.now() - Date.parse(state.lastRestartAt) >=
+          restartLimit.windowMinutes * 60_000
+        ) {
+          state.restartCount = 0
+          state.lastRestartAt = undefined
+        }
       }
       ready.add(serviceName)
       await saveWorkload(workload, false)
@@ -1727,6 +1799,25 @@ export async function getWorkloadsOverview(): Promise<WorkloadsOverviewResult> {
   }
 }
 
+export async function getWorkloadServiceForDiagnosis(
+  workloadId: string,
+  serviceName: string
+): Promise<{
+  workload: WorkloadView
+  service: WorkloadServiceView
+  spec: WorkloadServiceSpec
+} | null> {
+  const store = await readStore()
+  const workload = store.workloads.find((item) => item.id === workloadId)
+  if (!workload) return null
+  const spec = workload.spec.services.find((item) => item.name === serviceName)
+  if (!spec) return null
+  const view = toWorkloadView(workload)
+  const service = view.services.find((item) => item.name === serviceName)
+  if (!service) return null
+  return { workload: view, service, spec }
+}
+
 export function createWorkload(request: WorkloadCreateRequest): Promise<WorkloadCreateResult> {
   return withOperationLock(async () => {
     const validation = validateWorkloadSpec(request?.spec)
@@ -1772,6 +1863,16 @@ export function createWorkload(request: WorkloadCreateRequest): Promise<Workload
     workload.lastReconciledAt = nowIso()
     workload.lastError = deployment.errors.length > 0 ? deployment.errors.join(' ') : undefined
     if (!deployment.ok) {
+      const failureText = deployment.errors.join(' ')
+      if (/policy/i.test(failureText)) {
+        await logActivity({
+          category: 'policy',
+          level: 'warning',
+          title: 'Workload deployment blocked by policy',
+          detail: failureText,
+          related: { workloadId: workload.id, workload: workload.name }
+        })
+      }
       const hasDeployedResource = Object.values(workload.services).some(
         (state) => Boolean(state.deviceId || state.containerId)
       )

@@ -1,5 +1,11 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
 import type {
+  ActivityListResult,
+  AiConfigResult,
+  AiModelListResult,
+  AiSaveConfigRequest,
+  AiTestRequest,
+  AiTestResult,
   AppInfo,
   ComposeProject,
   ComposeProjectDeployRequest,
@@ -11,6 +17,7 @@ import type {
   ContainerPortPublishRequest,
   ContainerPortPublishResult,
   ContainerStats,
+  CreatePolicyRequest,
   DeviceConnectionStatus,
   DeviceExecOptions,
   DeviceSnapshot,
@@ -28,6 +35,10 @@ import type {
   OverlayNetworkRemoveResult,
   PairedDevice,
   PairedDeviceRemovalResult,
+  PoliciesOverviewResult,
+  PolicyOperationResult,
+  PolicyTranslationRequest,
+  PolicyTranslationResult,
   PostgresSqlRequest,
   PostgresSqlResult,
   ProjectActionRequest,
@@ -75,9 +86,12 @@ import type {
   SwarmNodeRemoveResult,
   TunnelCloseResult,
   TunnelOpenResult,
+  UpdatePolicyRequest,
   WorkloadActionRequest,
   WorkloadCreateRequest,
   WorkloadCreateResult,
+  WorkloadDiagnosisRequest,
+  WorkloadDiagnosisResult,
   WorkloadOperationResult,
   WorkloadUpdatedEvent,
   WorkloadsOverviewResult
@@ -283,6 +297,28 @@ const fleet = {
     ipcRenderer.invoke('resources:save-object', request),
   deleteS3Object: (request: S3DeleteObjectRequest): Promise<S3OperationResult> =>
     ipcRenderer.invoke('resources:delete-object', request),
+  getPoliciesOverview: (): Promise<PoliciesOverviewResult> =>
+    ipcRenderer.invoke('policies:overview'),
+  createPolicy: (request: CreatePolicyRequest): Promise<PolicyOperationResult> =>
+    ipcRenderer.invoke('policies:create', request),
+  updatePolicy: (request: UpdatePolicyRequest): Promise<PolicyOperationResult> =>
+    ipcRenderer.invoke('policies:update', request),
+  deletePolicy: (id: string): Promise<PolicyOperationResult> =>
+    ipcRenderer.invoke('policies:delete', id),
+  translatePolicy: (request: PolicyTranslationRequest): Promise<PolicyTranslationResult> =>
+    ipcRenderer.invoke('policies:translate', request),
+  getAiConfig: (): Promise<AiConfigResult> => ipcRenderer.invoke('ai:get-config'),
+  saveAiConfig: (request: AiSaveConfigRequest): Promise<AiConfigResult> =>
+    ipcRenderer.invoke('ai:save-config', request),
+  listAiModels: (endpoint?: string): Promise<AiModelListResult> =>
+    ipcRenderer.invoke('ai:list-models', endpoint),
+  testAiConnection: (request?: AiTestRequest): Promise<AiTestResult> =>
+    ipcRenderer.invoke('ai:test', request),
+  diagnoseWorkloadService: (
+    request: WorkloadDiagnosisRequest
+  ): Promise<WorkloadDiagnosisResult> => ipcRenderer.invoke('ai:diagnose', request),
+  listActivity: (limit?: number): Promise<ActivityListResult> =>
+    ipcRenderer.invoke('activity:list', limit),
   onSshPairProgress: (callback: (progress: SshPairProgress) => void): (() => void) => {
     const listener = (_event: IpcRendererEvent, progress: SshPairProgress): void => {
       callback(progress)

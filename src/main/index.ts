@@ -1,6 +1,15 @@
 import { app, BrowserWindow, ipcMain, shell, type WebContents } from 'electron'
 import { join } from 'node:path'
-import type { AppInfo, ComposeProject, ComposeProjectDeployRequest, ContainerActionRequest, ContainerConfig, ContainerInspectResult, ContainerListResult, ContainerLogsResult, ContainerPortPublishRequest, ContainerPortPublishResult, ContainerStats, DeviceConnectionStatus, DeviceExecRequest, DeviceSnapshot, DockerEnvironment, DockerOperationResult, ImageTransferResult, LocalDeviceInfo, LocalDockerImageListResult, LocalTunnelInfo, OverlayNetworkCreateRequest, OverlayNetworkCreateResult, OverlayNetworkListResult, OverlayNetworkRemoveRequest, OverlayNetworkRemoveResult, PairedDevice, PairedDeviceRemovalResult, PostgresSqlRequest, PostgresSqlResult, ProjectActionRequest, ProjectDeployResult, ProjectLogsResult, ProjectOperationResult, ProjectStatusResult, ResourceActionRequest, ResourceCreateDatabaseRequest, ResourceCreateResult, ResourceCreateStorageRequest, ResourceOperationResult, ResourcesOverviewResult, S3CreateBucketRequest, S3DeleteBucketRequest, S3DeleteObjectRequest, S3GetObjectRequest, S3GetObjectResult, S3ListBucketsResult, S3ListObjectsRequest, S3ListObjectsResult, S3OperationResult, S3PutObjectRequest, S3SaveObjectResult, SshConnectionOptions, SshDiscoveryResult, SshExecResult, SshPairProgress, SshPairRequest, SshPairResult, SshServerStatus, SshServerToggleResult, SshStatus, SshTestResult, SwarmInfo, SwarmInitRequest, SwarmInitResult, SwarmJoinRequest, SwarmJoinResult, SwarmJoinRole, SwarmJoinTokenResult, SwarmLeaveRequest, SwarmLeaveResult, SwarmNodeRemoveRequest, SwarmNodeRemoveResult, TunnelCloseResult, TunnelOpenResult, WorkloadActionRequest, WorkloadCreateRequest, WorkloadCreateResult, WorkloadOperationResult, WorkloadUpdatedEvent, WorkloadsOverviewResult } from '../shared/types'
+import type { ActivityListResult, AiConfigResult, AiModelListResult, AiSaveConfigRequest, AiTestRequest, AiTestResult, AppInfo, ComposeProject, ComposeProjectDeployRequest, ContainerActionRequest, ContainerConfig, ContainerInspectResult, ContainerListResult, ContainerLogsResult, ContainerPortPublishRequest, ContainerPortPublishResult, ContainerStats, CreatePolicyRequest, DeviceConnectionStatus, DeviceExecRequest, DeviceSnapshot, DockerEnvironment, DockerOperationResult, ImageTransferResult, LocalDeviceInfo, LocalDockerImageListResult, LocalTunnelInfo, OverlayNetworkCreateRequest, OverlayNetworkCreateResult, OverlayNetworkListResult, OverlayNetworkRemoveRequest, OverlayNetworkRemoveResult, PairedDevice, PairedDeviceRemovalResult, PoliciesOverviewResult, PolicyOperationResult, PolicyTranslationRequest, PolicyTranslationResult, PostgresSqlRequest, PostgresSqlResult, ProjectActionRequest, ProjectDeployResult, ProjectLogsResult, ProjectOperationResult, ProjectStatusResult, ResourceActionRequest, ResourceCreateDatabaseRequest, ResourceCreateResult, ResourceCreateStorageRequest, ResourceOperationResult, ResourcesOverviewResult, S3CreateBucketRequest, S3DeleteBucketRequest, S3DeleteObjectRequest, S3GetObjectRequest, S3GetObjectResult, S3ListBucketsResult, S3ListObjectsRequest, S3ListObjectsResult, S3OperationResult, S3PutObjectRequest, S3SaveObjectResult, SshConnectionOptions, SshDiscoveryResult, SshExecResult, SshPairProgress, SshPairRequest, SshPairResult, SshServerStatus, SshServerToggleResult, SshStatus, SshTestResult, SwarmInfo, SwarmInitRequest, SwarmInitResult, SwarmJoinRequest, SwarmJoinResult, SwarmJoinRole, SwarmJoinTokenResult, SwarmLeaveRequest, SwarmLeaveResult, SwarmNodeRemoveRequest, SwarmNodeRemoveResult, TunnelCloseResult, TunnelOpenResult, UpdatePolicyRequest, WorkloadActionRequest, WorkloadCreateRequest, WorkloadCreateResult, WorkloadDiagnosisRequest, WorkloadDiagnosisResult, WorkloadOperationResult, WorkloadUpdatedEvent, WorkloadsOverviewResult } from '../shared/types'
+import { listActivity } from './activity'
+import {
+  diagnoseWorkloadService,
+  getAiConfigView,
+  listAiModels,
+  saveAiConfig,
+  testAiConnection,
+  translatePolicyWithAi
+} from './ai'
 import { getLocalDeviceInfo } from './local-device'
 import { pairSshDevice, resolveSshHost } from './device-discovery'
 import {
@@ -47,6 +56,12 @@ import {
   reconcileAllWorkloads,
   startWorkloadReconciler
 } from './orchestrator'
+import {
+  createPolicy,
+  deletePolicy,
+  getPoliciesOverview,
+  updatePolicy
+} from './policies'
 import {
   createDatabaseResource,
   createS3Bucket,
@@ -328,6 +343,49 @@ function registerIpcHandlers(): void {
     'workloads:action',
     (_event, request: WorkloadActionRequest): Promise<WorkloadOperationResult> =>
       performWorkloadAction(request)
+  )
+  ipcMain.handle(
+    'policies:overview',
+    (): Promise<PoliciesOverviewResult> => getPoliciesOverview()
+  )
+  ipcMain.handle(
+    'policies:create',
+    (_event, request: CreatePolicyRequest): Promise<PolicyOperationResult> => createPolicy(request)
+  )
+  ipcMain.handle(
+    'policies:update',
+    (_event, request: UpdatePolicyRequest): Promise<PolicyOperationResult> => updatePolicy(request)
+  )
+  ipcMain.handle(
+    'policies:delete',
+    (_event, id: string): Promise<PolicyOperationResult> => deletePolicy(id)
+  )
+  ipcMain.handle(
+    'policies:translate',
+    (_event, request: PolicyTranslationRequest): Promise<PolicyTranslationResult> =>
+      translatePolicyWithAi(request)
+  )
+  ipcMain.handle('ai:get-config', (): Promise<AiConfigResult> => getAiConfigView())
+  ipcMain.handle(
+    'ai:save-config',
+    (_event, request: AiSaveConfigRequest): Promise<AiConfigResult> => saveAiConfig(request)
+  )
+  ipcMain.handle(
+    'ai:list-models',
+    (_event, endpoint?: string): Promise<AiModelListResult> => listAiModels(endpoint)
+  )
+  ipcMain.handle(
+    'ai:test',
+    (_event, request?: AiTestRequest): Promise<AiTestResult> => testAiConnection(request)
+  )
+  ipcMain.handle(
+    'ai:diagnose',
+    (_event, request: WorkloadDiagnosisRequest): Promise<WorkloadDiagnosisResult> =>
+      diagnoseWorkloadService(request)
+  )
+  ipcMain.handle(
+    'activity:list',
+    (_event, limit?: number): Promise<ActivityListResult> => listActivity(limit)
   )
   ipcMain.handle(
     'resources:overview',

@@ -6,6 +6,7 @@ import type {
   ContainerVolume,
   OverlayNetworkInfo,
   WorkloadAction,
+  WorkloadDiagnosisResult,
   WorkloadsOverview,
   WorkloadResourceSummary,
   WorkloadServiceSpec,
@@ -44,6 +45,12 @@ interface WorkloadMessage {
 interface LogState {
   loading: boolean
   content: string
+  error?: string
+}
+
+interface DiagnosisState {
+  loading: boolean
+  result?: WorkloadDiagnosisResult
   error?: string
 }
 
@@ -261,6 +268,7 @@ export function WorkloadsView(): React.JSX.Element {
   const [messages, setMessages] = useState<Record<string, WorkloadMessage>>({})
   const [openLogs, setOpenLogs] = useState<Record<string, boolean>>({})
   const [logs, setLogs] = useState<Record<string, LogState>>({})
+  const [diagnoses, setDiagnoses] = useState<Record<string, DiagnosisState>>({})
 
   const requestCounter = useRef(0)
 
@@ -652,6 +660,35 @@ export function WorkloadsView(): React.JSX.Element {
     const next = !openLogs[key]
     setOpenLogs((previous) => ({ ...previous, [key]: next }))
     if (next) void loadServiceLogs(workload, service)
+  }
+
+  async function diagnoseService(
+    workload: WorkloadView,
+    service: WorkloadServiceView
+  ): Promise<void> {
+    if (!api?.diagnoseWorkloadService) return
+    const key = `${workload.id}:${service.name}`
+    setDiagnoses((previous) => ({
+      ...previous,
+      [key]: { loading: true, result: previous[key]?.result }
+    }))
+    try {
+      const result = await api.diagnoseWorkloadService({
+        workloadId: workload.id,
+        serviceName: service.name
+      })
+      setDiagnoses((previous) => ({
+        ...previous,
+        [key]: result.ok
+          ? { loading: false, result }
+          : { loading: false, error: result.error ?? 'Unable to get an AI diagnosis.' }
+      }))
+    } catch (error) {
+      setDiagnoses((previous) => ({
+        ...previous,
+        [key]: { loading: false, error: errorText(error, 'Unable to get an AI diagnosis.') }
+      }))
+    }
   }
 
   const resources = overview?.resources ?? []
@@ -1248,7 +1285,73 @@ export function WorkloadsView(): React.JSX.Element {
                                 {logsVisible ? 'Hide logs' : 'Logs'}
                               </button>
                             )}
+                            <button
+                              className="containers-btn secondary small"
+                              type="button"
+                              onClick={() => void diagnoseService(workload, service)}
+                              disabled={Boolean(diagnoses[key]?.loading)}
+                              title="Ask the configured local AI model for a recommendation"
+                            >
+                              {diagnoses[key]?.loading ? 'Diagnosing…' : 'Diagnose'}
+                            </button>
                           </div>
+                          {diagnoses[key] && !diagnoses[key]?.loading && (
+                            <div className="workload-diagnosis" role="status">
+                              {diagnoses[key].error && (
+                                <p className="containers-error">{diagnoses[key].error}</p>
+                              )}
+                              {diagnoses[key].result?.recommendation && (
+                                <>
+                                  <div className="workload-diagnosis-head">
+                                    <span
+                                      className={`workload-diagnosis-severity ${diagnoses[key].result!.recommendation!.severity}`}
+                                    >
+                                      {diagnoses[key].result!.recommendation!.severity}
+                                    </span>
+                                    <b>AI recommendation (not applied)</b>
+                                    {diagnoses[key].result?.model && (
+                                      <small>
+                                        {diagnoses[key].result!.model}
+                                        {diagnoses[key].result?.latencyMs
+                                          ? ` · ${diagnoses[key].result!.latencyMs} ms`
+                                          : ''}
+                                      </small>
+                                    )}
+                                  </div>
+                                  <p>{diagnoses[key].result!.recommendation!.diagnosis}</p>
+                                  {diagnoses[key].result!.recommendation!.evidence.length > 0 && (
+                                    <ul>
+                                      {diagnoses[key].result!.recommendation!.evidence.map(
+                                        (item, index) => (
+                                          <li key={index}>{item}</li>
+                                        )
+                                      )}
+                                    </ul>
+                                  )}
+                                  <p className="workload-diagnosis-action">
+                                    Suggested action:{' '}
+                                    <b>{diagnoses[key].result!.recommendation!.recommendedAction}</b>
+                                    {diagnoses[key].result!.recommendation!.parameters
+                                      ?.cpus !== undefined &&
+                                      ` · ${diagnoses[key].result!.recommendation!.parameters.cpus} CPU`}
+                                    {diagnoses[key].result!.recommendation!.parameters
+                                      ?.memoryMb !== undefined &&
+                                      ` · ${diagnoses[key].result!.recommendation!.parameters.memoryMb} MB`}
+                                    {diagnoses[key].result!.recommendation!.confidence !==
+                                      undefined &&
+                                      ` · confidence ${Math.round(
+                                        diagnoses[key].result!.recommendation!.confidence! * 100
+                                      )}%`}
+                                  </p>
+                                  <p className="workload-diagnosis-note">
+                                    {diagnoses[key].result?.note ??
+                                      'Recommendation only — Fleet did not apply any action.'}{' '}
+                                    Use the workload actions above to apply changes manually.
+                                  </p>
+                                </>
+                              )}
+                            </div>
+                          )}
                           {logsVisible && (
                             <div className="workload-logs">
                               <div className="workload-logs-head">
