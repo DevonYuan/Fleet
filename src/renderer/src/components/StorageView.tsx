@@ -1,10 +1,11 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type DragEvent, type FormEvent } from 'react'
 import type {
   DeviceSnapshot,
   ManagedResourceAction,
   ManagedResourceView,
   OverlayNetworkInfo,
-  S3BucketInfo,
+  S3DownloadProgressEvent,
+  S3HeadObjectResult,
   S3ObjectInfo
 } from '@shared/types'
 import './containers.css'
@@ -15,22 +16,64 @@ interface ResourceMessage {
   text: string
 }
 
-interface BucketListState {
+interface ObjectListState {
   loading: boolean
-  list: S3BucketInfo[]
+  objects: S3ObjectInfo[]
+  prefixes: string[]
+  isTruncated: boolean
+  nextToken?: string
   error?: string
 }
 
-interface ObjectListState {
+interface BrowserState {
+  open: boolean
+  prefix: string
+  tokens: string[]
+  list: ObjectListState
+}
+
+interface UploadState {
+  uploadId?: string
+  fileName?: string
+  key?: string
+  received: number
+  total: number
+  active: boolean
+}
+
+interface DownloadState {
+  downloadId?: string
+  key?: string
+  received: number
+  total?: number
+  status: 'idle' | 'downloading' | 'done' | 'error'
+  path?: string
+  size?: number
+  error?: string
+}
+
+interface InspectState {
   loading: boolean
-  list: S3ObjectInfo[]
+  data?: S3HeadObjectResult
   error?: string
 }
 
 const RESOURCE_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/
+const BUCKET_NAME_PATTERN = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/
+const UPLOAD_CHUNK_SIZE = 512 * 1024
+const OBJECT_PAGE_SIZE = 100
 
 function errorText(error: unknown, fallback: string): string {
   return error instanceof Error && error.message ? error.message : fallback
+}
+
+function slugifyBucket(value: string): string {
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 63)
 }
 
 function resourceTone(resource: ManagedResourceView): string {
@@ -55,7 +98,18 @@ function formatBytes(bytes?: number): string {
   if (bytes === undefined) return '—'
   if (bytes < 1024) return `${bytes} B`
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
+}
+
+function progressPercent(received: number, total?: number): number {
+  if (!total || total <= 0) return received > 0 ? 100 : 0
+  return Math.min(100, Math.max(0, Math.round((received / total) * 100)))
+}
+
+function formatProgress(received: number, total?: number): string {
+  if (!total || total <= 0) return `${progressPercent(received, total)}% · ${formatBytes(received)}`
+  return `${progressPercent(received, total)}% · ${formatBytes(received)} / ${formatBytes(total)}`
 }
 
 function arrayBufferToBase64(buffer: ArrayBuffer): string {
@@ -73,6 +127,14 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
   return btoa(chunks.join(''))
 }
 
+function emptyListState(loading = false): ObjectListState {
+  return { loading, objects: [], prefixes: [], isTruncated: false }
+}
+
+function emptyBrowser(open = false): BrowserState {
+  return { open, prefix: '', tokens: [], list: emptyListState() }
+}
+
 export function StorageView(): React.JSX.Element {
   const api = window.fleet as Partial<typeof window.fleet> | undefined
 
@@ -83,7 +145,10 @@ export function StorageView(): React.JSX.Element {
   const [overlayNetworks, setOverlayNetworks] = useState<OverlayNetworkInfo[]>([])
 
   const [name, setName] = useState('')
-  const [deviceId, setDeviceId] = useState('')
+  const [bucketName, setBucketName] = useState('')
+  const [bucketEdited, setBucketEdited] = useState(false)
+  const [estimatedStorageGb, setEstimatedStorageGb] = useState('2')
+  const [deviceId, setDeviceId] = useState('auto')
   const [networkName, setNetworkName] = useState('')
   const [networkAlias, setNetworkAlias] = useState('')
   const [cpus, setCpus] = useState('')
@@ -94,27 +159,29 @@ export function StorageView(): React.JSX.Element {
 
   const [pending, setPending] = useState<{
     resourceId: string
-    action: ManagedResourceAction | 'remove'
+    action: ManagedResourceAction
   } | null>(null)
   const [messages, setMessages] = useState<Record<string, ResourceMessage>>({})
   const [copyNote, setCopyNote] = useState('')
-
-  const [bucketsOpen, setBucketsOpen] = useState<Record<string, boolean>>({})
-  const [buckets, setBuckets] = useState<Record<string, BucketListState>>({})
-  const [bucketInputs, setBucketInputs] = useState<Record<string, string>>({})
-  const [selectedBuckets, setSelectedBuckets] = useState<Record<string, string>>({})
-  const [bucketMessages, setBucketMessages] = useState<Record<string, ResourceMessage>>({})
-  const [objects, setObjects] = useState<Record<string, ObjectListState>>({})
-  const [objectKeyInputs, setObjectKeyInputs] = useState<Record<string, string>>({})
-  const [uploadFiles, setUploadFiles] = useState<Record<string, File | null>>({})
-  const [fileInputNonce, setFileInputNonce] = useState<Record<string, number>>({})
-  const [busyOps, setBusyOps] = useState<Record<string, boolean>>({})
-  const [resourceDeleteConfirm, setResourceDeleteConfirm] = useState<
+  const [secretVisible, setSecretVisible] = useState<Record<string, boolean>>({})
+  const [deleteConfirm, setDeleteConfirm] = useState<
     Record<string, { value: string; error?: string }>
   >({})
   const [bucketDeleteConfirm, setBucketDeleteConfirm] = useState<
-    Record<string, { bucket: string; value: string; error?: string }>
+    Record<string, { value: string; error?: string }>
   >({})
+  const [browsers, setBrowsers] = useState<Record<string, BrowserState>>({})
+  const [bucketMissing, setBucketMissing] = useState<Record<string, boolean>>({})
+  const [bucketBusy, setBucketBusy] = useState<Record<string, boolean>>({})
+  const [objectBusy, setObjectBusy] = useState<Record<string, boolean>>({})
+  const [uploads, setUploads] = useState<Record<string, UploadState>>({})
+  const [downloads, setDownloads] = useState<Record<string, DownloadState>>({})
+  const [inspectStates, setInspectStates] = useState<Record<string, InspectState>>({})
+  const [objectKeyInputs, setObjectKeyInputs] = useState<Record<string, string>>({})
+  const [uploadFiles, setUploadFiles] = useState<Record<string, File | null>>({})
+  const [fileInputNonces, setFileInputNonces] = useState<Record<string, number>>({})
+  const [dragActive, setDragActive] = useState<Record<string, boolean>>({})
+  const uploadCancelRef = useRef<Record<string, boolean>>({})
 
   async function refreshResources(silent = false): Promise<void> {
     if (!api?.getResourcesOverview) {
@@ -143,9 +210,9 @@ export function StorageView(): React.JSX.Element {
       const snapshots = await api.getDeviceSnapshots()
       setDevices(snapshots)
       setDeviceId((previous) => {
+        if (previous === 'auto') return previous
         if (previous && snapshots.some((item) => item.device.id === previous)) return previous
-        const connected = snapshots.find((item) => item.status.state === 'connected')
-        return (connected ?? snapshots[0])?.device.id ?? ''
+        return 'auto'
       })
       if (typeof api.listOverlayNetworks === 'function') {
         const connected = snapshots.find((item) => item.status.state === 'connected')
@@ -155,7 +222,7 @@ export function StorageView(): React.JSX.Element {
         }
       }
     } catch {
-      // Device/network lookup is best effort; provisioning will report errors.
+      // Device/network lookup is best effort; provisioning reports errors.
     }
   }
 
@@ -176,6 +243,59 @@ export function StorageView(): React.JSX.Element {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api])
+
+  useEffect(() => {
+    const unsubscribe = api?.onS3DownloadProgress?.((event: S3DownloadProgressEvent) => {
+      setDownloads((previous) => {
+        const current = previous[event.resourceId]
+        if (!current) return previous
+        if (event.state === 'progress') {
+          return {
+            ...previous,
+            [event.resourceId]: {
+              ...current,
+              downloadId: current.downloadId ?? event.downloadId,
+              received: event.receivedBytes,
+              ...(event.totalBytes !== undefined ? { total: event.totalBytes } : {}),
+              status: 'downloading'
+            }
+          }
+        }
+        if (event.state === 'done') {
+          return {
+            ...previous,
+            [event.resourceId]: {
+              ...current,
+              downloadId: undefined,
+              received: event.receivedBytes,
+              ...(event.size !== undefined ? { total: event.size, size: event.size } : {}),
+              path: event.path,
+              status: 'done'
+            }
+          }
+        }
+        return {
+          ...previous,
+          [event.resourceId]: {
+            ...current,
+            downloadId: undefined,
+            status: 'error',
+            error: event.error ?? 'Unable to download the object.'
+          }
+        }
+      })
+    })
+    return () => unsubscribe?.()
+  }, [api])
+
+  function setResourceMessage(resourceId: string, message: ResourceMessage | null): void {
+    setMessages((previous) => {
+      const next = { ...previous }
+      if (message) next[resourceId] = message
+      else delete next[resourceId]
+      return next
+    })
+  }
 
   async function copyText(value: string, label: string): Promise<void> {
     try {
@@ -204,8 +324,28 @@ export function StorageView(): React.JSX.Element {
       )
       return
     }
-    if (!deviceId) {
-      setFormError('Select a target device.')
+    const trimmedBucket = bucketName.trim().toLowerCase()
+    if (!trimmedBucket) {
+      setFormError('Enter a bucket name.')
+      return
+    }
+    if (
+      trimmedBucket.length < 3 ||
+      trimmedBucket.length > 63 ||
+      !BUCKET_NAME_PATTERN.test(trimmedBucket) ||
+      trimmedBucket.includes('..') ||
+      trimmedBucket.includes('.-') ||
+      trimmedBucket.includes('-.') ||
+      /^\d+\.\d+\.\d+\.\d+$/.test(trimmedBucket)
+    ) {
+      setFormError(
+        'Bucket names must be 3–63 lowercase letters, digits, periods or hyphens, start and end with a letter or digit, and not look like an IP address.'
+      )
+      return
+    }
+    const estimated = Number(estimatedStorageGb.trim())
+    if (!estimatedStorageGb.trim() || !Number.isFinite(estimated) || estimated <= 0) {
+      setFormError('Estimated capacity must be a positive number of gigabytes.')
       return
     }
     let cpusValue: number | undefined
@@ -233,7 +373,9 @@ export function StorageView(): React.JSX.Element {
     try {
       const result = await api.createStorage({
         name: trimmedName,
-        deviceId,
+        bucketName: trimmedBucket,
+        estimatedStorageGb: estimated,
+        deviceId: deviceId || 'auto',
         ...(networkName
           ? { networkName, ...(networkAlias.trim() ? { networkAlias: networkAlias.trim() } : {}) }
           : {}),
@@ -250,7 +392,11 @@ export function StorageView(): React.JSX.Element {
         result.output ?? `Object storage “${created.name}” is running on ${created.deviceName}.`
       )
       setName('')
+      setBucketName('')
+      setBucketEdited(false)
       setNetworkAlias('')
+      setCpus('')
+      setMemoryMb('')
       void refreshResources(true)
     } catch (error) {
       setFormError(errorText(error, 'Unable to provision object storage.'))
@@ -261,31 +407,34 @@ export function StorageView(): React.JSX.Element {
 
   async function runAction(
     resource: ManagedResourceView,
-    action: ManagedResourceAction | 'remove',
+    action: ManagedResourceAction,
     confirmName?: string
   ): Promise<void> {
     if (!api?.resourceAction || pending) return
-    if (action === 'remove' && !confirmName) return
+    if ((action === 'remove' || action === 'delete-data') && !confirmName) return
     if (action === 'recreate') {
       const confirmed = window.confirm(
-        `Recreate the container for “${resource.name}”?\n\nThe persistent volume “${resource.volumeName}” and credentials are preserved, so buckets and objects survive. The S3 API is briefly unavailable.`
+        `Recreate the containers for “${resource.name}”?\n\nThe persistent volume “${resource.volumeName}”, bucket and objects are preserved. The S3 API is briefly unavailable.`
       )
       if (!confirmed) return
     }
     setPending({ resourceId: resource.id, action })
-    setMessages((previous) => {
-      const next = { ...previous }
-      delete next[resource.id]
-      return next
-    })
+    setResourceMessage(resource.id, null)
     try {
       const result = await api.resourceAction({
         resourceId: resource.id,
         action,
-        ...(action === 'remove' ? { confirmed: true, confirmName } : {})
+        ...(action === 'remove' || action === 'delete-data'
+          ? { confirmed: true, confirmName }
+          : {})
       })
-      if (action === 'remove' && result.ok) {
+      if ((action === 'remove' || action === 'delete-data') && result.ok) {
         setResources((previous) => previous.filter((item) => item.id !== resource.id))
+        setDeleteConfirm((previous) => {
+          const next = { ...previous }
+          delete next[resource.id]
+          return next
+        })
         setFormSuccess(`Object storage “${resource.name}” and its data were deleted.`)
         return
       }
@@ -296,448 +445,616 @@ export function StorageView(): React.JSX.Element {
         )
       }
       if (!result.ok) {
-        setMessages((previous) => ({
-          ...previous,
-          [resource.id]: {
-            kind: 'error',
-            text: result.error ?? `Unable to ${action} the storage resource.`
-          }
-        }))
+        setResourceMessage(resource.id, {
+          kind: 'error',
+          text: result.error ?? `Unable to ${action} the storage resource.`
+        })
         return
       }
       const label =
-        action === 'recreate'
+        result.output ??
+        (action === 'recreate'
           ? `Recreated “${resource.name}” while preserving its data volume.`
-          : `${action[0].toUpperCase()}${action.slice(1)} completed for “${resource.name}”.`
-      setMessages((previous) => ({
-        ...previous,
-        [resource.id]: { kind: 'success', text: label }
-      }))
+          : action === 'remove-instance'
+            ? `Containers for “${resource.name}” removed; its data volume was kept.`
+            : `${action[0].toUpperCase()}${action.slice(1)} completed for “${resource.name}”.`)
+      setResourceMessage(resource.id, { kind: 'success', text: label })
       void refreshResources(true)
     } catch (error) {
-      setMessages((previous) => ({
-        ...previous,
-        [resource.id]: {
-          kind: 'error',
-          text: errorText(error, `Unable to ${action} the storage resource.`)
-        }
-      }))
+      setResourceMessage(resource.id, {
+        kind: 'error',
+        text: errorText(error, `Unable to ${action} the storage resource.`)
+      })
     } finally {
       setPending(null)
     }
   }
 
-  function setBucketMessage(resourceId: string, message: ResourceMessage | null): void {
-    setBucketMessages((previous) => {
-      const next = { ...previous }
-      if (message) next[resourceId] = message
-      else delete next[resourceId]
-      return next
-    })
+  function requestDelete(resource: ManagedResourceView): void {
+    setDeleteConfirm((previous) => ({ ...previous, [resource.id]: { value: '' } }))
+    setResourceMessage(resource.id, null)
   }
 
-  function setBusy(key: string, value: boolean): void {
-    setBusyOps((previous) => {
-      const next = { ...previous }
-      if (value) next[key] = true
-      else delete next[key]
-      return next
-    })
-  }
-
-  async function loadBuckets(resource: ManagedResourceView): Promise<void> {
-    if (!api?.listS3Buckets) return
-    setBuckets((previous) => ({
-      ...previous,
-      [resource.id]: {
-        loading: true,
-        list: previous[resource.id]?.list ?? [],
-        error: undefined
-      }
-    }))
-    try {
-      const result = await api.listS3Buckets(resource.id)
-      if (!result.ok) {
-        setBuckets((previous) => ({
-          ...previous,
-          [resource.id]: {
-            loading: false,
-            list: previous[resource.id]?.list ?? [],
-            error: result.error ?? 'Unable to list buckets.'
-          }
-        }))
-        return
-      }
-      setBuckets((previous) => ({
-        ...previous,
-        [resource.id]: { loading: false, list: result.buckets }
-      }))
-      const selected = selectedBuckets[resource.id]
-      if (selected && !result.buckets.some((bucket) => bucket.name === selected)) {
-        setSelectedBuckets((previous) => {
-          const next = { ...previous }
-          delete next[resource.id]
-          return next
-        })
-      }
-    } catch (error) {
-      setBuckets((previous) => ({
-        ...previous,
-        [resource.id]: {
-          loading: false,
-          list: previous[resource.id]?.list ?? [],
-          error: errorText(error, 'Unable to list buckets.')
-        }
-      }))
-    }
-  }
-
-  async function toggleBuckets(resource: ManagedResourceView): Promise<void> {
-    const next = !bucketsOpen[resource.id]
-    setBucketsOpen((previous) => ({ ...previous, [resource.id]: next }))
-    setBucketMessage(resource.id, null)
-    if (next) await loadBuckets(resource)
-  }
-
-  async function createBucket(resource: ManagedResourceView): Promise<void> {
-    if (!api?.createS3Bucket) return
-    const bucket = (bucketInputs[resource.id] ?? '').trim()
-    if (!bucket) {
-      setBucketMessage(resource.id, { kind: 'error', text: 'Enter a bucket name.' })
-      return
-    }
-    const key = `bucket:${resource.id}`
-    setBusy(key, true)
-    setBucketMessage(resource.id, null)
-    try {
-      const result = await api.createS3Bucket({ resourceId: resource.id, name: bucket })
-      if (!result.ok) {
-        setBucketMessage(resource.id, {
-          kind: 'error',
-          text: result.error ?? 'Unable to create the bucket.'
-        })
-        return
-      }
-      setBucketInputs((previous) => ({ ...previous, [resource.id]: '' }))
-      setBucketMessage(resource.id, { kind: 'success', text: `Bucket “${bucket}” created.` })
-      await loadBuckets(resource)
-    } catch (error) {
-      setBucketMessage(resource.id, {
-        kind: 'error',
-        text: errorText(error, 'Unable to create the bucket.')
-      })
-    } finally {
-      setBusy(key, false)
-    }
-  }
-
-  async function deleteBucket(
-    resource: ManagedResourceView,
-    bucket: string,
-    confirmName?: string
-  ): Promise<void> {
-    if (!api?.deleteS3Bucket || !confirmName) return
-    const key = `bucket:${resource.id}`
-    setBusy(key, true)
-    setBucketMessage(resource.id, null)
-    try {
-      const result = await api.deleteS3Bucket({
-        resourceId: resource.id,
-        bucket,
-        confirmed: true,
-        confirmName
-      })
-      if (!result.ok) {
-        setBucketMessage(resource.id, {
-          kind: 'error',
-          text: result.error ?? 'Unable to delete the bucket.'
-        })
-        return
-      }
-      setBucketMessage(resource.id, { kind: 'success', text: `Bucket “${bucket}” deleted.` })
-      setBucketDeleteConfirm((previous) => {
-        const next = { ...previous }
-        delete next[`${resource.id}:${bucket}`]
-        return next
-      })
-      if (selectedBuckets[resource.id] === bucket) {
-        setSelectedBuckets((previous) => {
-          const next = { ...previous }
-          delete next[resource.id]
-          return next
-        })
-      }
-      await loadBuckets(resource)
-    } catch (error) {
-      setBucketMessage(resource.id, {
-        kind: 'error',
-        text: errorText(error, 'Unable to delete the bucket.')
-      })
-    } finally {
-      setBusy(key, false)
-    }
-  }
-
-  function requestResourceDelete(resource: ManagedResourceView): void {
-    setResourceDeleteConfirm((previous) => ({ ...previous, [resource.id]: { value: '' } }))
-    setMessages((previous) => {
-      const next = { ...previous }
-      delete next[resource.id]
-      return next
-    })
-  }
-
-  function cancelResourceDelete(resourceId: string): void {
-    setResourceDeleteConfirm((previous) => {
+  function cancelDelete(resourceId: string): void {
+    setDeleteConfirm((previous) => {
       const next = { ...previous }
       delete next[resourceId]
       return next
     })
   }
 
-  function confirmResourceDelete(resource: ManagedResourceView): void {
-    const entry = resourceDeleteConfirm[resource.id]
+  function confirmDelete(resource: ManagedResourceView): void {
+    const entry = deleteConfirm[resource.id]
     if (!entry) return
     if (entry.value.trim() !== resource.name) {
-      setResourceDeleteConfirm((previous) => ({
+      setDeleteConfirm((previous) => ({
         ...previous,
-        [resource.id]: {
-          ...entry,
-          error: `Type “${resource.name}” exactly to confirm deletion.`
-        }
+        [resource.id]: { ...entry, error: `Type “${resource.name}” exactly to confirm deletion.` }
       }))
       return
     }
-    cancelResourceDelete(resource.id)
-    void runAction(resource, 'remove', entry.value.trim())
+    cancelDelete(resource.id)
+    void runAction(resource, 'delete-data', entry.value.trim())
+  }
+
+  async function loadObjects(
+    resource: ManagedResourceView,
+    prefix: string,
+    tokens: string[]
+  ): Promise<void> {
+    const bucket = resource.s3?.bucketName
+    if (!bucket) {
+      setResourceMessage(resource.id, {
+        kind: 'error',
+        text: 'This resource has no bucket metadata. Recreate it to provision a bucket-scoped allocation.'
+      })
+      return
+    }
+    if (!api?.listS3Objects) {
+      setResourceMessage(resource.id, {
+        kind: 'error',
+        text: 'Restart Fleet to load object browsing.'
+      })
+      return
+    }
+    setBrowsers((previous) => {
+      const existing = previous[resource.id] ?? emptyBrowser(true)
+      return {
+        ...previous,
+        [resource.id]: {
+          ...existing,
+          open: true,
+          prefix,
+          tokens,
+          list: { ...existing.list, loading: true, error: undefined }
+        }
+      }
+    })
+    try {
+      const token = tokens.length > 0 ? tokens[tokens.length - 1] : undefined
+      const result = await api.listS3Objects({
+        resourceId: resource.id,
+        bucket,
+        prefix,
+        delimiter: '/',
+        ...(token ? { continuationToken: token } : {}),
+        maxKeys: OBJECT_PAGE_SIZE
+      })
+      const message = result.error ?? ''
+      const missing = !result.ok && /NoSuchBucket|does not exist/i.test(message)
+      setBucketMissing((previous) => ({
+        ...previous,
+        [resource.id]: result.ok ? false : missing || previous[resource.id] || false
+      }))
+      setBrowsers((previous) => {
+        const existing = previous[resource.id] ?? emptyBrowser(true)
+        return {
+          ...previous,
+          [resource.id]: {
+            ...existing,
+            open: true,
+            prefix,
+            tokens,
+            list: result.ok
+              ? {
+                  loading: false,
+                  objects: result.objects ?? [],
+                  prefixes: result.prefixes ?? [],
+                  isTruncated: Boolean(result.isTruncated),
+                  nextToken: result.nextContinuationToken
+                }
+              : {
+                  ...emptyListState(),
+                  error: message || 'Unable to list objects.'
+                }
+          }
+        }
+      })
+    } catch (error) {
+      setBrowsers((previous) => {
+        const existing = previous[resource.id] ?? emptyBrowser(true)
+        return {
+          ...previous,
+          [resource.id]: {
+            ...existing,
+            open: true,
+            prefix,
+            tokens,
+            list: {
+              ...emptyListState(),
+              error: errorText(error, 'Unable to list objects.')
+            }
+          }
+        }
+      })
+    }
+  }
+
+  async function toggleBrowser(resource: ManagedResourceView): Promise<void> {
+    const current = browsers[resource.id] ?? emptyBrowser(false)
+    if (current.open) {
+      setBrowsers((previous) => ({
+        ...previous,
+        [resource.id]: { ...(previous[resource.id] ?? emptyBrowser()), open: false }
+      }))
+      return
+    }
+    setResourceMessage(resource.id, null)
+    await loadObjects(resource, current.prefix, current.tokens)
+  }
+
+  async function createDefaultBucket(resource: ManagedResourceView): Promise<void> {
+    const bucket = resource.s3?.bucketName
+    if (!bucket || !api?.createS3Bucket) return
+    setBucketBusy((previous) => ({ ...previous, [resource.id]: true }))
+    setResourceMessage(resource.id, null)
+    try {
+      const result = await api.createS3Bucket({ resourceId: resource.id, name: bucket })
+      if (!result.ok) {
+        setResourceMessage(resource.id, {
+          kind: 'error',
+          text: result.error ?? 'Unable to create the bucket.'
+        })
+        return
+      }
+      setBucketMissing((previous) => ({ ...previous, [resource.id]: false }))
+      setResourceMessage(resource.id, {
+        kind: 'success',
+        text: `Bucket “${bucket}” created.`
+      })
+      const browser = browsers[resource.id]
+      await loadObjects(resource, browser?.prefix ?? '', browser?.tokens ?? [])
+    } catch (error) {
+      setResourceMessage(resource.id, {
+        kind: 'error',
+        text: errorText(error, 'Unable to create the bucket.')
+      })
+    } finally {
+      setBucketBusy((previous) => ({ ...previous, [resource.id]: false }))
+    }
   }
 
   function requestBucketDelete(resource: ManagedResourceView, bucket: string): void {
     setBucketDeleteConfirm((previous) => ({
       ...previous,
-      [`${resource.id}:${bucket}`]: { bucket, value: '' }
+      [resource.id]: { value: '', error: `Type “${bucket}” exactly to confirm deletion.` }
     }))
-    setBucketMessage(resource.id, null)
+    setResourceMessage(resource.id, null)
   }
 
-  function cancelBucketDelete(resourceId: string, bucket: string): void {
+  function cancelBucketDelete(resourceId: string): void {
     setBucketDeleteConfirm((previous) => {
       const next = { ...previous }
-      delete next[`${resourceId}:${bucket}`]
+      delete next[resourceId]
       return next
     })
   }
 
-  function confirmBucketDelete(resource: ManagedResourceView, bucket: string): void {
-    const confirmKey = `${resource.id}:${bucket}`
-    const entry = bucketDeleteConfirm[confirmKey]
+  async function confirmBucketDelete(
+    resource: ManagedResourceView,
+    bucket: string
+  ): Promise<void> {
+    const entry = bucketDeleteConfirm[resource.id]
     if (!entry) return
     if (entry.value.trim() !== bucket) {
       setBucketDeleteConfirm((previous) => ({
         ...previous,
-        [confirmKey]: {
+        [resource.id]: {
           ...entry,
           error: `Type “${bucket}” exactly to confirm deletion.`
         }
       }))
       return
     }
-    cancelBucketDelete(resource.id, bucket)
-    void deleteBucket(resource, bucket, entry.value.trim())
+    if (!api?.deleteS3Bucket) return
+    setBucketBusy((previous) => ({ ...previous, [resource.id]: true }))
+    setResourceMessage(resource.id, null)
+    try {
+      const result = await api.deleteS3Bucket({
+        resourceId: resource.id,
+        bucket,
+        confirmed: true,
+        confirmName: entry.value.trim()
+      })
+      if (!result.ok) {
+        setBucketDeleteConfirm((previous) => ({
+          ...previous,
+          [resource.id]: { ...entry, error: result.error ?? 'Unable to delete the bucket.' }
+        }))
+        return
+      }
+      setBucketDeleteConfirm((previous) => {
+        const next = { ...previous }
+        delete next[resource.id]
+        return next
+      })
+      setBucketMissing((previous) => ({ ...previous, [resource.id]: true }))
+      setBrowsers((previous) => {
+        const existing = previous[resource.id] ?? emptyBrowser(true)
+        return {
+          ...previous,
+          [resource.id]: {
+            ...existing,
+            prefix: '',
+            tokens: [],
+            list: emptyListState()
+          }
+        }
+      })
+      setResourceMessage(resource.id, {
+        kind: 'success',
+        text: `Bucket “${bucket}” deleted. The storage service remains running without a bucket.`
+      })
+    } catch (error) {
+      setBucketDeleteConfirm((previous) => ({
+        ...previous,
+        [resource.id]: { ...entry, error: errorText(error, 'Unable to delete the bucket.') }
+      }))
+    } finally {
+      setBucketBusy((previous) => ({ ...previous, [resource.id]: false }))
+    }
   }
 
-  function objectKeyFor(resourceId: string, bucket: string): string {
-    return `${resourceId}:${bucket}`
-  }
+  async function uploadObject(resource: ManagedResourceView): Promise<void> {
+    const bucket = resource.s3?.bucketName
+    if (!bucket || !api?.startS3Upload || !api?.writeS3UploadChunk || !api?.finishS3Upload) {
+      setResourceMessage(resource.id, {
+        kind: 'error',
+        text: 'Restart Fleet to load S3 uploads.'
+      })
+      return
+    }
+    const file = uploadFiles[resource.id] ?? null
+    if (!file) {
+      setResourceMessage(resource.id, { kind: 'error', text: 'Choose a file to upload.' })
+      return
+    }
+    if (uploads[resource.id]?.active) return
+    const browser = browsers[resource.id] ?? emptyBrowser(true)
+    const rawKey = (objectKeyInputs[resource.id] ?? '').trim()
+    const key = rawKey ? rawKey.replace(/^\/+/, '') : `${browser.prefix}${file.name}`
+    if (!key) {
+      setResourceMessage(resource.id, { kind: 'error', text: 'Enter an object key.' })
+      return
+    }
 
-  async function loadObjects(
-    resource: ManagedResourceView,
-    bucket: string
-  ): Promise<void> {
-    if (!api?.listS3Objects) return
-    const key = objectKeyFor(resource.id, bucket)
-    setObjects((previous) => ({
+    uploadCancelRef.current[resource.id] = false
+    setResourceMessage(resource.id, null)
+    setUploads((previous) => ({
       ...previous,
-      [key]: { loading: true, list: previous[key]?.list ?? [], error: undefined }
+      [resource.id]: {
+        fileName: file.name,
+        key,
+        received: 0,
+        total: file.size,
+        active: true
+      }
+    }))
+
+    let uploadId: string | undefined
+    try {
+      const start = await api.startS3Upload({
+        resourceId: resource.id,
+        bucket,
+        key,
+        size: file.size,
+        contentType: file.type || 'application/octet-stream'
+      })
+      if (!start.ok || !start.uploadId) {
+        throw new Error(start.error ?? 'Unable to start the upload.')
+      }
+      uploadId = start.uploadId
+      setUploads((previous) => ({
+        ...previous,
+        [resource.id]: { ...previous[resource.id], uploadId, fileName: file.name, key }
+      }))
+
+      let offset = 0
+      while (offset < file.size) {
+        if (uploadCancelRef.current[resource.id]) break
+        const end = Math.min(file.size, offset + UPLOAD_CHUNK_SIZE)
+        const buffer = await file.slice(offset, end).arrayBuffer()
+        const written = await api.writeS3UploadChunk({
+          uploadId,
+          contentBase64: arrayBufferToBase64(buffer)
+        })
+        if (!written.ok) throw new Error(written.error ?? 'Unable to upload the object data.')
+        offset = end
+        setUploads((previous) => {
+          const current = previous[resource.id]
+          if (!current) return previous
+          return {
+            ...previous,
+            [resource.id]: {
+              ...current,
+              received: written.receivedBytes ?? offset,
+              total: written.size ?? file.size
+            }
+          }
+        })
+      }
+
+      if (uploadCancelRef.current[resource.id]) {
+        await api.cancelS3Upload?.({ uploadId }).catch(() => undefined)
+        setUploads((previous) => ({
+          ...previous,
+          [resource.id]: { received: 0, total: 0, active: false }
+        }))
+        setResourceMessage(resource.id, { kind: 'success', text: 'Upload cancelled.' })
+        return
+      }
+
+      setUploads((previous) => ({
+        ...previous,
+        [resource.id]: { ...previous[resource.id], received: file.size, total: file.size }
+      }))
+      const finish = await api.finishS3Upload({ uploadId })
+      uploadId = undefined
+      if (!finish.ok) {
+        if (uploadCancelRef.current[resource.id]) {
+          setUploads((previous) => ({
+            ...previous,
+            [resource.id]: { received: 0, total: 0, active: false }
+          }))
+          setResourceMessage(resource.id, { kind: 'success', text: 'Upload cancelled.' })
+          return
+        }
+        throw new Error(finish.error ?? 'Unable to finish the upload.')
+      }
+      setUploads((previous) => ({
+        ...previous,
+        [resource.id]: { received: 0, total: 0, active: false }
+      }))
+      setObjectKeyInputs((previous) => ({ ...previous, [resource.id]: '' }))
+      setUploadFiles((previous) => ({ ...previous, [resource.id]: null }))
+      setFileInputNonces((previous) => ({
+        ...previous,
+        [resource.id]: (previous[resource.id] ?? 0) + 1
+      }))
+      setResourceMessage(resource.id, {
+        kind: 'success',
+        text: `Uploaded “${key}” (${formatBytes(file.size)}).`
+      })
+      await loadObjects(resource, browser.prefix, browser.tokens)
+    } catch (error) {
+      if (uploadId) {
+        await api.cancelS3Upload?.({ uploadId }).catch(() => undefined)
+      }
+      setUploads((previous) => ({
+        ...previous,
+        [resource.id]: { received: 0, total: 0, active: false }
+      }))
+      if (uploadCancelRef.current[resource.id]) {
+        setResourceMessage(resource.id, { kind: 'success', text: 'Upload cancelled.' })
+      } else {
+        setResourceMessage(resource.id, {
+          kind: 'error',
+          text: errorText(error, 'Unable to upload the object.')
+        })
+      }
+    }
+  }
+
+  async function cancelUpload(resource: ManagedResourceView): Promise<void> {
+    uploadCancelRef.current[resource.id] = true
+    const uploadId = uploads[resource.id]?.uploadId
+    if (uploadId && api?.cancelS3Upload) {
+      await api.cancelS3Upload({ uploadId }).catch(() => undefined)
+    }
+    setUploads((previous) => ({
+      ...previous,
+      [resource.id]: { received: 0, total: 0, active: false }
+    }))
+    setResourceMessage(resource.id, { kind: 'success', text: 'Upload cancelled.' })
+  }
+
+  async function startDownload(resource: ManagedResourceView, key: string): Promise<void> {
+    const bucket = resource.s3?.bucketName
+    if (!bucket || !api?.startS3Download) {
+      setResourceMessage(resource.id, {
+        kind: 'error',
+        text: 'Restart Fleet to load S3 downloads.'
+      })
+      return
+    }
+    if (downloads[resource.id]?.status === 'downloading') return
+    setResourceMessage(resource.id, null)
+    setDownloads((previous) => ({
+      ...previous,
+      [resource.id]: { key, received: 0, status: 'downloading' }
     }))
     try {
-      const result = await api.listS3Objects({ resourceId: resource.id, bucket })
-      if (!result.ok) {
-        setObjects((previous) => ({
+      const result = await api.startS3Download({
+        resourceId: resource.id,
+        bucket,
+        key
+      })
+      if (!result.ok || !result.downloadId) {
+        setDownloads((previous) => ({
           ...previous,
-          [key]: {
-            loading: false,
-            list: previous[key]?.list ?? [],
-            error: result.error ?? 'Unable to list objects.'
+          [resource.id]: {
+            key,
+            received: 0,
+            status: 'error',
+            error: result.error ?? 'Unable to start the download.'
           }
         }))
         return
       }
-      setObjects((previous) => ({
-        ...previous,
-        [key]: { loading: false, list: result.objects }
-      }))
+      setDownloads((previous) => {
+        const current = previous[resource.id]
+        if (!current || current.status !== 'downloading') return previous
+        return {
+          ...previous,
+          [resource.id]: { ...current, downloadId: result.downloadId, key }
+        }
+      })
     } catch (error) {
-      setObjects((previous) => ({
+      setDownloads((previous) => ({
         ...previous,
-        [key]: {
-          loading: false,
-          list: previous[key]?.list ?? [],
-          error: errorText(error, 'Unable to list objects.')
+        [resource.id]: {
+          key,
+          received: 0,
+          status: 'error',
+          error: errorText(error, 'Unable to start the download.')
         }
       }))
     }
   }
 
-  async function openBucket(resource: ManagedResourceView, bucket: string): Promise<void> {
-    setSelectedBuckets((previous) => ({ ...previous, [resource.id]: bucket }))
-    setBucketMessage(resource.id, null)
-    await loadObjects(resource, bucket)
+  async function cancelDownload(resource: ManagedResourceView): Promise<void> {
+    const downloadId = downloads[resource.id]?.downloadId
+    if (downloadId && api?.cancelS3Download) {
+      await api.cancelS3Download({ downloadId }).catch(() => undefined)
+    }
+    setDownloads((previous) => ({
+      ...previous,
+      [resource.id]: { received: 0, status: 'idle' }
+    }))
   }
 
-  async function uploadObject(resource: ManagedResourceView, bucket: string): Promise<void> {
-    if (!api?.putS3Object) return
-    const file = uploadFiles[resource.id] ?? null
-    if (!file) {
-      setBucketMessage(resource.id, { kind: 'error', text: 'Choose a file to upload.' })
+  function dismissDownload(resourceId: string): void {
+    setDownloads((previous) => ({
+      ...previous,
+      [resourceId]: { received: 0, status: 'idle' }
+    }))
+  }
+
+  async function inspectObject(resource: ManagedResourceView, key: string): Promise<void> {
+    const bucket = resource.s3?.bucketName
+    if (!bucket || !api?.headS3Object) {
+      setResourceMessage(resource.id, {
+        kind: 'error',
+        text: 'Restart Fleet to load object inspection.'
+      })
       return
     }
-    const key = (objectKeyInputs[resource.id] ?? '').trim() || file.name
-    const busyKey = `object:${resource.id}:${bucket}`
-    setBusy(busyKey, true)
-    setBucketMessage(resource.id, null)
+    const inspectKey = `${resource.id}:${key}`
+    setInspectStates((previous) => ({
+      ...previous,
+      [inspectKey]: { loading: true }
+    }))
     try {
-      const buffer = await file.arrayBuffer()
-      const result = await api.putS3Object({
+      const result = await api.headS3Object({
         resourceId: resource.id,
         bucket,
-        key,
-        contentBase64: arrayBufferToBase64(buffer),
-        contentType: file.type || 'application/octet-stream'
+        key
       })
-      if (!result.ok) {
-        setBucketMessage(resource.id, {
-          kind: 'error',
-          text: result.error ?? 'Unable to upload the object.'
-        })
-        return
-      }
-      setObjectKeyInputs((previous) => ({ ...previous, [resource.id]: '' }))
-      setUploadFiles((previous) => ({ ...previous, [resource.id]: null }))
-      setFileInputNonce((previous) => ({
+      setInspectStates((previous) => ({
         ...previous,
-        [resource.id]: (previous[resource.id] ?? 0) + 1
+        [inspectKey]: {
+          loading: false,
+          ...(result.ok ? { data: result } : { error: result.error ?? 'Unable to inspect object.' })
+        }
       }))
-      setBucketMessage(resource.id, {
-        kind: 'success',
-        text: `Uploaded “${key}” to “${bucket}” (${formatBytes(buffer.byteLength)}).`
-      })
-      await loadObjects(resource, bucket)
     } catch (error) {
-      setBucketMessage(resource.id, {
-        kind: 'error',
-        text: errorText(error, 'Unable to upload the object.')
-      })
-    } finally {
-      setBusy(busyKey, false)
+      setInspectStates((previous) => ({
+        ...previous,
+        [inspectKey]: {
+          loading: false,
+          error: errorText(error, 'Unable to inspect object.')
+        }
+      }))
     }
   }
 
-  async function deleteObject(
-    resource: ManagedResourceView,
-    bucket: string,
-    objectKey: string
-  ): Promise<void> {
-    if (!api?.deleteS3Object) return
-    const confirmed = window.confirm(
-      `Delete object “${objectKey}” from “${bucket}”? This permanently deletes the stored data.`
-    )
-    if (!confirmed) return
-    const busyKey = `object:${resource.id}:${bucket}`
-    setBusy(busyKey, true)
-    setBucketMessage(resource.id, null)
+  function closeInspect(resourceId: string, key: string): void {
+    const inspectKey = `${resourceId}:${key}`
+    setInspectStates((previous) => {
+      const next = { ...previous }
+      delete next[inspectKey]
+      return next
+    })
+  }
+
+  async function deleteObject(resource: ManagedResourceView, key: string): Promise<void> {
+    const bucket = resource.s3?.bucketName
+    if (!bucket || !api?.deleteS3Object) return
+    if (
+      !window.confirm(
+        `Delete object “${key}” from “${bucket}”? This permanently deletes the stored data.`
+      )
+    ) {
+      return
+    }
+    setObjectBusy((previous) => ({ ...previous, [resource.id]: true }))
+    setResourceMessage(resource.id, null)
     try {
       const result = await api.deleteS3Object({
         resourceId: resource.id,
         bucket,
-        key: objectKey,
+        key,
         confirmed: true
       })
       if (!result.ok) {
-        setBucketMessage(resource.id, {
+        setResourceMessage(resource.id, {
           kind: 'error',
           text: result.error ?? 'Unable to delete the object.'
         })
         return
       }
-      setBucketMessage(resource.id, {
-        kind: 'success',
-        text: `Deleted object “${objectKey}”.`
+      setInspectStates((previous) => {
+        const next = { ...previous }
+        delete next[`${resource.id}:${key}`]
+        return next
       })
-      await loadObjects(resource, bucket)
+      setResourceMessage(resource.id, {
+        kind: 'success',
+        text: `Deleted object “${key}”.`
+      })
+      const browser = browsers[resource.id] ?? emptyBrowser(true)
+      await loadObjects(resource, browser.prefix, browser.tokens)
     } catch (error) {
-      setBucketMessage(resource.id, {
+      setResourceMessage(resource.id, {
         kind: 'error',
         text: errorText(error, 'Unable to delete the object.')
       })
     } finally {
-      setBusy(busyKey, false)
+      setObjectBusy((previous) => ({ ...previous, [resource.id]: false }))
     }
   }
 
-  async function downloadObject(
-    resource: ManagedResourceView,
-    bucket: string,
-    objectKey: string
-  ): Promise<void> {
-    if (!api?.saveS3Object) {
-      setBucketMessage(resource.id, {
-        kind: 'error',
-        text: 'Restart Fleet to load S3 object downloads.'
-      })
-      return
-    }
-    const busyKey = `object:${resource.id}:${bucket}`
-    setBusy(busyKey, true)
-    setBucketMessage(resource.id, null)
-    try {
-      const result = await api.saveS3Object({
-        resourceId: resource.id,
-        bucket,
-        key: objectKey
-      })
-      if (!result.ok) {
-        setBucketMessage(resource.id, {
-          kind: 'error',
-          text: result.error ?? 'Unable to download the object.'
-        })
-        return
-      }
-      setBucketMessage(resource.id, {
-        kind: 'success',
-        text: `Saved “${objectKey}” to ${result.path ?? 'Downloads'} (${formatBytes(result.size)}).`
-      })
-    } catch (error) {
-      setBucketMessage(resource.id, {
-        kind: 'error',
-        text: errorText(error, 'Unable to download the object.')
-      })
-    } finally {
-      setBusy(busyKey, false)
+  function handleDrop(resource: ManagedResourceView, event: DragEvent<HTMLDivElement>): void {
+    event.preventDefault()
+    setDragActive((previous) => ({ ...previous, [resource.id]: false }))
+    if (uploads[resource.id]?.active) return
+    const file = event.dataTransfer.files?.[0] ?? null
+    if (file) {
+      setUploadFiles((previous) => ({ ...previous, [resource.id]: file }))
     }
   }
 
   return (
     <div className="containers-view resources-view">
       <header className="containers-head">
-        <div className="eyebrow">Storage</div>
-        <h1>Managed S3-compatible object storage</h1>
+        <div className="eyebrow">File storage</div>
+        <h1>S3-compatible buckets on your devices</h1>
         <p>
-          Provision MinIO object storage on a connected device with a persistent volume and
-          generated S3 credentials. Create buckets, upload and download objects through Fleet’s S3
-          API client over an SSH tunnel, or connect apps through the local or overlay endpoint.
-          Recreating the container preserves buckets and objects; deleting the resource requires
-          typing its exact name and removes all data.
+          Provision a SeaweedFS object storage allocation and default bucket on a connected device.
+          Each allocation uses a persistent volume, a dedicated backend network and an isolated S3
+          gateway with bucket-scoped application credentials. Browse, upload, inspect and download
+          files through Fleet’s streaming S3 client over an SSH tunnel, or connect apps through the
+          local endpoint or project network.
         </p>
       </header>
 
@@ -754,8 +1071,8 @@ export function StorageView(): React.JSX.Element {
 
       <div className="resources-grid">
         <section className="containers-card">
-          <div className="eyebrow">New object storage</div>
-          <h2>Provision MinIO</h2>
+          <div className="eyebrow">New bucket allocation</div>
+          <h2>Provision SeaweedFS storage</h2>
 
           <form className="containers-form" onSubmit={(event) => void handleCreate(event)}>
             <div className="resources-row-2">
@@ -765,11 +1082,47 @@ export function StorageView(): React.JSX.Element {
                   type="text"
                   aria-label="Storage name"
                   value={name}
-                  onChange={(event) => setName(event.target.value)}
+                  onChange={(event) => {
+                    const next = event.target.value
+                    setName(next)
+                    if (!bucketEdited) setBucketName(slugifyBucket(next))
+                  }}
                   placeholder="media-storage"
                   spellCheck={false}
                   autoCapitalize="none"
                   autoCorrect="off"
+                  disabled={creating}
+                />
+              </label>
+              <label className="containers-field">
+                <span>Bucket name</span>
+                <input
+                  type="text"
+                  aria-label="Bucket name"
+                  value={bucketName}
+                  onChange={(event) => {
+                    setBucketEdited(true)
+                    setBucketName(event.target.value.toLowerCase())
+                  }}
+                  placeholder="media"
+                  spellCheck={false}
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  disabled={creating}
+                />
+              </label>
+            </div>
+
+            <div className="resources-row-2">
+              <label className="containers-field">
+                <span>Estimated capacity (GB)</span>
+                <input
+                  type="text"
+                  aria-label="Estimated capacity GB"
+                  value={estimatedStorageGb}
+                  onChange={(event) => setEstimatedStorageGb(event.target.value)}
+                  placeholder="2"
+                  inputMode="decimal"
                   disabled={creating}
                 />
               </label>
@@ -781,6 +1134,7 @@ export function StorageView(): React.JSX.Element {
                   onChange={(event) => setDeviceId(event.target.value)}
                   disabled={creating}
                 >
+                  <option value="auto">Auto (choose eligible device)</option>
                   {devices.map((device) => (
                     <option key={device.device.id} value={device.device.id}>
                       {deviceOptionLabel(device)}
@@ -792,14 +1146,14 @@ export function StorageView(): React.JSX.Element {
 
             <div className="resources-row-2">
               <label className="containers-field">
-                <span>Overlay network (optional)</span>
+                <span>Project network (optional)</span>
                 <select
-                  aria-label="Overlay network"
+                  aria-label="Project network"
                   value={networkName}
                   onChange={(event) => setNetworkName(event.target.value)}
                   disabled={creating}
                 >
-                  <option value="">None (device-local)</option>
+                  <option value="">None (device-local tunnel only)</option>
                   {overlayNetworks.map((network) => (
                     <option key={network.id} value={network.name}>
                       {network.name}
@@ -815,7 +1169,7 @@ export function StorageView(): React.JSX.Element {
                   aria-label="Network alias"
                   value={networkAlias}
                   onChange={(event) => setNetworkAlias(event.target.value)}
-                  placeholder="s3"
+                  placeholder="storage"
                   spellCheck={false}
                   autoCapitalize="none"
                   autoCorrect="off"
@@ -852,9 +1206,11 @@ export function StorageView(): React.JSX.Element {
             </div>
 
             <p className="resources-note">
-              Uses image <code>bitnamilegacy/minio:latest</code> with generated access/secret keys,
-              a persistent volume at <code>/bitnami/minio/data</code>, and loopback-only API and
-              console ports exposed through SSH tunnels.
+              Uses pinned image <code>chrislusf/seaweedfs:4.58</code> with a persistent volume at{' '}
+              <code>/data</code>, a dedicated backend network, and an isolated S3 gateway that only
+              publishes an authenticated S3 endpoint on loopback. The default bucket receives its
+              own bucket-scoped application credentials; administrator keys stay in the main
+              process.
             </p>
 
             {formError && (
@@ -871,9 +1227,9 @@ export function StorageView(): React.JSX.Element {
             <button
               className="containers-btn primary"
               type="submit"
-              disabled={creating || !name.trim() || !deviceId}
+              disabled={creating || !name.trim() || !bucketName.trim()}
             >
-              {creating ? 'Provisioning object storage…' : 'Create MinIO object storage'}
+              {creating ? 'Provisioning storage…' : 'Create bucket allocation'}
             </button>
           </form>
         </section>
@@ -881,8 +1237,8 @@ export function StorageView(): React.JSX.Element {
         <section className="containers-card">
           <div className="resources-card-head">
             <div>
-              <div className="eyebrow">Managed object storage</div>
-              <h2>S3 resources</h2>
+              <div className="eyebrow">Managed storage</div>
+              <h2>S3 buckets</h2>
             </div>
             <button
               className="containers-btn secondary small"
@@ -895,28 +1251,35 @@ export function StorageView(): React.JSX.Element {
           </div>
 
           {resources.length === 0 ? (
-            <p className="containers-muted">No managed object storage yet.</p>
+            <p className="containers-muted">No managed storage yet.</p>
           ) : (
             <div className="container-list">
               {resources.map((resource) => {
                 const s3 = resource.s3
+                const bucket = s3?.bucketName
                 const message = messages[resource.id]
-                const bucketMessage = bucketMessages[resource.id]
-                const bucketState = buckets[resource.id]
-                const bucketsVisible = Boolean(bucketsOpen[resource.id])
-                const selectedBucket = selectedBuckets[resource.id]
-                const objectListKey = selectedBucket
-                  ? objectKeyFor(resource.id, selectedBucket)
-                  : ''
-                const objectState = objectListKey ? objects[objectListKey] : undefined
                 const busy = pending?.resourceId === resource.id
                 const pendingAction = busy ? pending?.action : undefined
                 const running = resource.state === 'running'
+                const browser = browsers[resource.id] ?? emptyBrowser(false)
+                const list = browser.list
+                const upload = uploads[resource.id]
+                const download = downloads[resource.id]
+                const bucketIsBusy = Boolean(bucketBusy[resource.id])
+                const objectIsBusy = Boolean(objectBusy[resource.id])
+                const isSecretVisible = Boolean(secretVisible[resource.id])
+                const deleteEntry = deleteConfirm[resource.id]
+                const bucketDeleteEntry = bucketDeleteConfirm[resource.id]
                 const uploadFile = uploadFiles[resource.id] ?? null
-                const bucketBusy = Boolean(busyOps[`bucket:${resource.id}`])
-                const objectBusy = Boolean(
-                  busyOps[`object:${resource.id}:${selectedBucket ?? ''}`]
-                )
+                const uploadBusy = Boolean(upload?.active)
+                const downloadBusy = download?.status === 'downloading'
+                const prefixSegments = browser.prefix.split('/').filter(Boolean)
+                const keyInput = objectKeyInputs[resource.id] ?? ''
+                const effectiveKey = keyInput.trim()
+                  ? keyInput.trim().replace(/^\/+/, '')
+                  : uploadFile
+                    ? `${browser.prefix}${uploadFile.name}`
+                    : ''
                 return (
                   <article className="container-card resource-card" key={resource.id}>
                     <div className="container-card-head">
@@ -926,8 +1289,8 @@ export function StorageView(): React.JSX.Element {
                           <span className="resource-kind-badge">S3</span>
                         </h3>
                         <p>
-                          {resource.deviceName} · {resource.containerName} · volume{' '}
-                          {resource.volumeName}
+                          {resource.deviceName}
+                          {bucket ? ` · bucket ${bucket}` : ''} · volume {resource.volumeName}
                         </p>
                       </div>
                       <div className="resource-state">
@@ -941,23 +1304,48 @@ export function StorageView(): React.JSX.Element {
 
                     <div className="resource-meta">
                       <span>ID {resource.id.slice(0, 12)}</span>
+                      <span>{resource.image}</span>
                       {resource.networkName && (
                         <span>
-                          network {resource.networkName}
+                          project network {resource.networkName}
                           {resource.networkAlias ? ` · alias ${resource.networkAlias}` : ''}
                         </span>
                       )}
-                      {resource.hostPort && <span>API loopback port {resource.hostPort}</span>}
+                      {resource.hostPort && <span>S3 loopback port {resource.hostPort}</span>}
+                      {resource.estimatedStorageGb !== undefined && (
+                        <span>estimated {resource.estimatedStorageGb} GB</span>
+                      )}
+                      {resource.storageUsageMb !== undefined && (
+                        <span>used {resource.storageUsageMb} MB</span>
+                      )}
                       <span>{resource.state}</span>
                     </div>
 
                     {resource.lastError && (
                       <p className="containers-error resource-error">{resource.lastError}</p>
                     )}
+                    {resource.storageWarning && (
+                      <p className="resources-warning">{resource.storageWarning}</p>
+                    )}
 
                     {s3 && (
                       <>
                         <dl className="resource-facts">
+                          {s3.bucketName && (
+                            <div>
+                              <dt>Bucket</dt>
+                              <dd>
+                                <code>{s3.bucketName}</code>
+                                <button
+                                  className="resource-copy"
+                                  type="button"
+                                  onClick={() => void copyText(s3.bucketName!, 'Bucket')}
+                                >
+                                  Copy
+                                </button>
+                              </dd>
+                            </div>
+                          )}
                           <div>
                             <dt>Region</dt>
                             <dd>
@@ -987,7 +1375,21 @@ export function StorageView(): React.JSX.Element {
                           <div>
                             <dt>Secret key</dt>
                             <dd>
-                              <code>{s3.secretKey}</code>
+                              <code>
+                                {isSecretVisible ? s3.secretKey : '••••••••••••••••••••••••'}
+                              </code>
+                              <button
+                                className="resource-copy"
+                                type="button"
+                                onClick={() =>
+                                  setSecretVisible((previous) => ({
+                                    ...previous,
+                                    [resource.id]: !previous[resource.id]
+                                  }))
+                                }
+                              >
+                                {isSecretVisible ? 'Hide' : 'Reveal'}
+                              </button>
                               <button
                                 className="resource-copy"
                                 type="button"
@@ -998,7 +1400,7 @@ export function StorageView(): React.JSX.Element {
                             </dd>
                           </div>
                           <div>
-                            <dt>S3 API endpoint</dt>
+                            <dt>Local S3 endpoint</dt>
                             <dd>
                               {s3.apiEndpoint ? (
                                 <>
@@ -1006,56 +1408,52 @@ export function StorageView(): React.JSX.Element {
                                   <button
                                     className="resource-copy"
                                     type="button"
-                                    onClick={() => void copyText(s3.apiEndpoint!, 'API endpoint')}
+                                    onClick={() => void copyText(s3.apiEndpoint!, 'S3 endpoint')}
                                   >
                                     Copy
                                   </button>
                                 </>
                               ) : (
                                 <span className="resources-muted-inline">
-                                  Available when the device is connected and the storage is
-                                  running.
+                                  Available when the device is connected and the storage is running.
                                 </span>
                               )}
                             </dd>
                           </div>
-                          {s3.consoleUrl && (
+                          {s3.containerEndpoint && (
                             <div>
-                              <dt>Console</dt>
+                              <dt>Project network endpoint</dt>
                               <dd>
-                                <a
-                                  className="resource-link"
-                                  href={s3.consoleUrl}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                >
-                                  {s3.consoleUrl}
-                                </a>
+                                <code className="resource-connection">{s3.containerEndpoint}</code>
                                 <button
                                   className="resource-copy"
                                   type="button"
-                                  onClick={() => void copyText(s3.consoleUrl!, 'Console URL')}
+                                  onClick={() =>
+                                    void copyText(s3.containerEndpoint!, 'Project endpoint')
+                                  }
                                 >
                                   Copy
                                 </button>
                               </dd>
                             </div>
                           )}
-                          {s3.apiEndpoint && (
+                          {s3.apiEndpoint && s3.bucketName && (
                             <div>
                               <dt>CLI example</dt>
                               <dd>
                                 <code className="resource-connection">
-                                  {`AWS_ACCESS_KEY_ID=${s3.accessKey} AWS_SECRET_ACCESS_KEY=${s3.secretKey} AWS_DEFAULT_REGION=${s3.region} aws --endpoint-url ${s3.apiEndpoint} s3 ls`}
+                                  {`AWS_ACCESS_KEY_ID=<access key> AWS_SECRET_ACCESS_KEY=<secret key> AWS_DEFAULT_REGION=${s3.region} aws --endpoint-url ${s3.apiEndpoint} s3 ls s3://${s3.bucketName}/`}
                                 </code>
                               </dd>
                             </div>
                           )}
                         </dl>
                         <p className="resources-muted-inline">
-                          Use path-style addressing with region <code>{s3.region}</code>. The
-                          endpoint is a localhost SSH tunnel to the device loopback port
-                          {resource.hostPort ? ` ${resource.hostPort}` : ''}.
+                          Use path-style addressing with region <code>{s3.region}</code>. The local
+                          endpoint is an SSH tunnel to the gateway loopback port
+                          {resource.hostPort ? ` ${resource.hostPort}` : ''}. Application
+                          credentials are scoped to the default bucket; the container endpoint is
+                          only reachable from containers on the selected project network.
                         </p>
                       </>
                     )}
@@ -1069,6 +1467,65 @@ export function StorageView(): React.JSX.Element {
                       >
                         {message.text}
                       </p>
+                    )}
+
+                    {download && download.status !== 'idle' && (
+                      <div className="resource-transfer-panel">
+                        {download.status === 'downloading' && (
+                          <>
+                            <div className="resource-progress-head">
+                              <span>Downloading “{download.key}”…</span>
+                              <span>{formatProgress(download.received, download.total)}</span>
+                            </div>
+                            <div className="resource-progress">
+                              <div
+                                className="resource-progress-bar"
+                                style={{
+                                  width: `${progressPercent(download.received, download.total)}%`
+                                }}
+                              />
+                            </div>
+                            <div className="resource-transfer-actions">
+                              <button
+                                className="containers-btn secondary small"
+                                type="button"
+                                onClick={() => void cancelDownload(resource)}
+                              >
+                                Cancel download
+                              </button>
+                            </div>
+                          </>
+                        )}
+                        {download.status === 'done' && (
+                          <div className="resource-transfer-row">
+                            <span>
+                              Saved “{download.key}” to <code>{download.path}</code> (
+                              {formatBytes(download.size)}).
+                            </span>
+                            <button
+                              className="containers-btn secondary small"
+                              type="button"
+                              onClick={() => dismissDownload(resource.id)}
+                            >
+                              Dismiss
+                            </button>
+                          </div>
+                        )}
+                        {download.status === 'error' && (
+                          <div className="resource-transfer-row">
+                            <span className="containers-error">
+                              {download.error ?? 'Unable to download the object.'}
+                            </span>
+                            <button
+                              className="containers-btn secondary small"
+                              type="button"
+                              onClick={() => dismissDownload(resource.id)}
+                            >
+                              Dismiss
+                            </button>
+                          </div>
+                        )}
+                      </div>
                     )}
 
                     <div className="resource-actions">
@@ -1096,11 +1553,21 @@ export function StorageView(): React.JSX.Element {
                           className="containers-btn primary small"
                           type="button"
                           onClick={() => void runAction(resource, 'start')}
-                          disabled={busy}
+                          disabled={
+                            busy || resource.state === 'offline' || resource.state === 'missing'
+                          }
                         >
                           {pendingAction === 'start' ? 'Starting…' : 'Start'}
                         </button>
                       )}
+                      <button
+                        className="containers-btn secondary small"
+                        type="button"
+                        onClick={() => void runAction(resource, 'test-connection')}
+                        disabled={busy || !running}
+                      >
+                        {pendingAction === 'test-connection' ? 'Testing…' : 'Test connection'}
+                      </button>
                       <button
                         className="containers-btn secondary small"
                         type="button"
@@ -1112,28 +1579,43 @@ export function StorageView(): React.JSX.Element {
                       <button
                         className="containers-btn secondary small"
                         type="button"
-                        onClick={() => requestResourceDelete(resource)}
+                        onClick={() => void runAction(resource, 'remove-instance')}
+                        disabled={
+                          busy || resource.state === 'missing' || resource.state === 'offline'
+                        }
+                      >
+                        {pendingAction === 'remove-instance'
+                          ? 'Removing…'
+                          : 'Remove instance (keep data)'}
+                      </button>
+                      <button
+                        className="containers-btn secondary small"
+                        type="button"
+                        onClick={() => requestDelete(resource)}
                         disabled={busy}
                       >
-                        {pendingAction === 'remove' ? 'Deleting…' : 'Delete data & resource'}
+                        {pendingAction === 'delete-data' || pendingAction === 'remove'
+                          ? 'Deleting…'
+                          : 'Delete data & resource'}
                       </button>
                     </div>
 
-                    {resourceDeleteConfirm[resource.id] && (
+                    {deleteEntry && (
                       <div className="resource-delete-panel">
                         <p className="resources-note">
-                          Deleting “{resource.name}” permanently deletes its container, all buckets
-                          and objects, and persistent volume “{resource.volumeName}”. This cannot
+                          Deleting “{resource.name}” permanently removes its storage containers,
+                          backend network, bucket “{bucket ?? '—'}” and all objects, persistent
+                          volume “{resource.volumeName}”, and stored credential files. This cannot
                           be undone. Type the exact resource name “{resource.name}” to confirm.
                         </p>
                         <div className="resource-delete-row">
                           <input
                             type="text"
                             aria-label="Confirm resource name"
-                            value={resourceDeleteConfirm[resource.id].value}
+                            value={deleteEntry.value}
                             placeholder={resource.name}
                             onChange={(event) =>
-                              setResourceDeleteConfirm((previous) => ({
+                              setDeleteConfirm((previous) => ({
                                 ...previous,
                                 [resource.id]: { value: event.target.value }
                               }))
@@ -1146,26 +1628,22 @@ export function StorageView(): React.JSX.Element {
                           <button
                             className="containers-btn primary small danger"
                             type="button"
-                            onClick={() => confirmResourceDelete(resource)}
-                            disabled={
-                              busy || !resourceDeleteConfirm[resource.id].value.trim()
-                            }
+                            onClick={() => confirmDelete(resource)}
+                            disabled={busy || !deleteEntry.value.trim()}
                           >
                             Delete forever
                           </button>
                           <button
                             className="containers-btn secondary small"
                             type="button"
-                            onClick={() => cancelResourceDelete(resource.id)}
+                            onClick={() => cancelDelete(resource.id)}
                             disabled={busy}
                           >
                             Cancel
                           </button>
                         </div>
-                        {resourceDeleteConfirm[resource.id].error && (
-                          <p className="containers-error">
-                            {resourceDeleteConfirm[resource.id].error}
-                          </p>
+                        {deleteEntry.error && (
+                          <p className="containers-error">{deleteEntry.error}</p>
                         )}
                       </div>
                     )}
@@ -1174,254 +1652,269 @@ export function StorageView(): React.JSX.Element {
                       <button
                         className="containers-btn secondary small"
                         type="button"
-                        onClick={() => void toggleBuckets(resource)}
+                        onClick={() => void toggleBrowser(resource)}
+                        disabled={!bucket}
                       >
-                        {bucketsVisible ? 'Hide buckets & objects' : 'Buckets & objects'}
+                        {browser.open ? 'Hide files' : 'Browse files'}
                       </button>
 
-                      {bucketsVisible && (
+                      {browser.open && bucket && (
                         <div className="resource-buckets-panel">
-                          {bucketMessage && (
-                            <p
-                              className={
-                                bucketMessage.kind === 'error'
-                                  ? 'containers-error'
-                                  : 'containers-success'
-                              }
-                              role={bucketMessage.kind === 'error' ? 'alert' : 'status'}
-                            >
-                              {bucketMessage.text}
-                            </p>
-                          )}
-
-                          <div className="resource-bucket-create">
-                            <label className="containers-field">
-                              <span>New bucket</span>
-                              <input
-                                type="text"
-                                aria-label="New bucket name"
-                                value={bucketInputs[resource.id] ?? ''}
-                                onChange={(event) =>
-                                  setBucketInputs((previous) => ({
-                                    ...previous,
-                                    [resource.id]: event.target.value
-                                  }))
-                                }
-                                placeholder="my-bucket"
-                                spellCheck={false}
-                                autoCapitalize="none"
-                                autoCorrect="off"
-                                disabled={bucketBusy}
-                              />
-                            </label>
-                            <button
-                              className="containers-btn primary small"
-                              type="button"
-                              onClick={() => void createBucket(resource)}
-                              disabled={bucketBusy || !(bucketInputs[resource.id] ?? '').trim()}
-                            >
-                              {bucketBusy ? 'Working…' : 'Create bucket'}
-                            </button>
-                            <button
-                              className="containers-btn secondary small"
-                              type="button"
-                              onClick={() => void loadBuckets(resource)}
-                              disabled={bucketState?.loading}
-                            >
-                              {bucketState?.loading ? 'Refreshing…' : 'Refresh buckets'}
-                            </button>
-                          </div>
-
-                          {bucketState?.error && (
-                            <p className="containers-error" role="alert">
-                              {bucketState.error}
-                            </p>
-                          )}
-
-                          {!bucketState || bucketState.loading ? (
-                            <p className="containers-muted">Loading buckets…</p>
-                          ) : bucketState.list.length === 0 ? (
-                            <p className="containers-muted">No buckets yet.</p>
-                          ) : (
-                            <div className="bucket-list">
-                              {bucketState.list.map((bucket) => {
-                                const selected = selectedBucket === bucket.name
-                                const confirmKey = `${resource.id}:${bucket.name}`
-                                const deleteState = bucketDeleteConfirm[confirmKey]
-                                return (
-                                  <div className="bucket-item" key={bucket.name}>
-                                    <div
-                                      className={`bucket-row${selected ? ' selected' : ''}`}
-                                    >
-                                      <div className="bucket-info">
-                                        <b>{bucket.name}</b>
-                                        {bucket.createdAt && (
-                                          <small>
-                                            created {new Date(bucket.createdAt).toLocaleString()}
-                                          </small>
-                                        )}
-                                      </div>
-                                      <div className="bucket-actions">
-                                        <button
-                                          className="containers-btn secondary small"
-                                          type="button"
-                                          onClick={() => void openBucket(resource, bucket.name)}
-                                          disabled={busy}
-                                        >
-                                          {selected ? 'Reload objects' : 'Open objects'}
-                                        </button>
-                                        <button
-                                          className="containers-btn secondary small"
-                                          type="button"
-                                          onClick={() =>
-                                            requestBucketDelete(resource, bucket.name)
-                                          }
-                                          disabled={bucketBusy}
-                                        >
-                                          Delete bucket
-                                        </button>
-                                      </div>
-                                    </div>
-                                    {deleteState && (
-                                      <div className="resource-delete-panel bucket-delete-panel">
-                                        <p className="resources-note">
-                                          Deleting bucket “{bucket.name}” permanently deletes it
-                                          and any objects inside. The bucket must be empty. Type
-                                          the exact bucket name “{bucket.name}” to confirm.
-                                        </p>
-                                        <div className="resource-delete-row">
-                                          <input
-                                            type="text"
-                                            aria-label="Confirm bucket name"
-                                            value={deleteState.value}
-                                            placeholder={bucket.name}
-                                            onChange={(event) =>
-                                              setBucketDeleteConfirm((previous) => ({
-                                                ...previous,
-                                                [confirmKey]: {
-                                                  ...deleteState,
-                                                  value: event.target.value,
-                                                  error: undefined
-                                                }
-                                              }))
-                                            }
-                                            spellCheck={false}
-                                            autoCapitalize="none"
-                                            autoCorrect="off"
-                                            disabled={bucketBusy}
-                                          />
-                                          <button
-                                            className="containers-btn primary small danger"
-                                            type="button"
-                                            onClick={() =>
-                                              confirmBucketDelete(resource, bucket.name)
-                                            }
-                                            disabled={bucketBusy || !deleteState.value.trim()}
-                                          >
-                                            Delete forever
-                                          </button>
-                                          <button
-                                            className="containers-btn secondary small"
-                                            type="button"
-                                            onClick={() =>
-                                              cancelBucketDelete(resource.id, bucket.name)
-                                            }
-                                            disabled={bucketBusy}
-                                          >
-                                            Cancel
-                                          </button>
-                                        </div>
-                                        {deleteState.error && (
-                                          <p className="containers-error">
-                                            {deleteState.error}
-                                          </p>
-                                        )}
-                                      </div>
-                                    )}
-                                  </div>
-                                )
-                              })}
-                            </div>
-                          )}
-
-                          {selectedBucket && (
-                            <div className="resource-objects-panel">
-                              <div className="resource-subhead">
-                                <span>
-                                  Objects in <b>{selectedBucket}</b>
-                                </span>
-                                <button
-                                  className="containers-btn secondary small"
-                                  type="button"
-                                  onClick={() => void loadObjects(resource, selectedBucket)}
-                                  disabled={objectState?.loading}
-                                >
-                                  {objectState?.loading ? 'Loading…' : 'Refresh objects'}
-                                </button>
-                              </div>
-
-                              <div className="resource-upload-row">
-                                <label className="containers-field">
-                                  <span>Object key (optional)</span>
-                                  <input
-                                    type="text"
-                                    aria-label="Object key"
-                                    value={objectKeyInputs[resource.id] ?? ''}
-                                    onChange={(event) =>
-                                      setObjectKeyInputs((previous) => ({
-                                        ...previous,
-                                        [resource.id]: event.target.value
-                                      }))
-                                    }
-                                    placeholder="folder/file.txt"
-                                    spellCheck={false}
-                                    autoCapitalize="none"
-                                    autoCorrect="off"
-                                    disabled={objectBusy}
-                                  />
-                                </label>
-                                <label className="containers-field">
-                                  <span>File</span>
-                                  <input
-                                    key={fileInputNonce[resource.id] ?? 0}
-                                    type="file"
-                                    aria-label="Upload file"
-                                    onChange={(event) => {
-                                      const file = event.target.files?.[0] ?? null
-                                      setUploadFiles((previous) => ({
-                                        ...previous,
-                                        [resource.id]: file
-                                      }))
-                                    }}
-                                    disabled={objectBusy}
-                                  />
-                                </label>
+                          <div className="resource-subhead">
+                            <span>
+                              Bucket <b>{bucket}</b>
+                            </span>
+                            <div className="bucket-actions">
+                              <button
+                                className="containers-btn secondary small"
+                                type="button"
+                                onClick={() => void loadObjects(resource, browser.prefix, browser.tokens)}
+                                disabled={list.loading || bucketIsBusy}
+                              >
+                                {list.loading ? 'Refreshing…' : 'Refresh'}
+                              </button>
+                              {bucketMissing[resource.id] ? (
                                 <button
                                   className="containers-btn primary small"
                                   type="button"
-                                  onClick={() => void uploadObject(resource, selectedBucket)}
-                                  disabled={objectBusy || !uploadFile}
+                                  onClick={() => void createDefaultBucket(resource)}
+                                  disabled={bucketIsBusy}
                                 >
-                                  {objectBusy ? 'Working…' : 'Upload object'}
+                                  {bucketIsBusy ? 'Creating…' : 'Create bucket'}
+                                </button>
+                              ) : (
+                                <button
+                                  className="containers-btn secondary small"
+                                  type="button"
+                                  onClick={() => requestBucketDelete(resource, bucket)}
+                                  disabled={bucketIsBusy}
+                                >
+                                  Delete empty bucket
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {bucketDeleteEntry && (
+                            <div className="resource-delete-panel bucket-delete-panel">
+                              <p className="resources-note">
+                                Deleting bucket “{bucket}” permanently removes the bucket and its
+                                metadata, but keeps the storage service and volume. The bucket must
+                                be empty. Type the exact bucket name “{bucket}” to confirm.
+                              </p>
+                              <div className="resource-delete-row">
+                                <input
+                                  type="text"
+                                  aria-label="Confirm bucket name"
+                                  value={bucketDeleteEntry.value}
+                                  placeholder={bucket}
+                                  onChange={(event) =>
+                                    setBucketDeleteConfirm((previous) => ({
+                                      ...previous,
+                                      [resource.id]: {
+                                        ...bucketDeleteEntry,
+                                        value: event.target.value
+                                      }
+                                    }))
+                                  }
+                                  spellCheck={false}
+                                  autoCapitalize="none"
+                                  autoCorrect="off"
+                                  disabled={bucketIsBusy}
+                                />
+                                <button
+                                  className="containers-btn primary small danger"
+                                  type="button"
+                                  onClick={() => void confirmBucketDelete(resource, bucket)}
+                                  disabled={bucketIsBusy || !bucketDeleteEntry.value.trim()}
+                                >
+                                  Delete bucket
+                                </button>
+                                <button
+                                  className="containers-btn secondary small"
+                                  type="button"
+                                  onClick={() => cancelBucketDelete(resource.id)}
+                                  disabled={bucketIsBusy}
+                                >
+                                  Cancel
                                 </button>
                               </div>
-
-                              {objectState?.error && (
-                                <p className="containers-error" role="alert">
-                                  {objectState.error}
-                                </p>
+                              {bucketDeleteEntry.error && (
+                                <p className="containers-error">{bucketDeleteEntry.error}</p>
                               )}
+                            </div>
+                          )}
 
-                              {!objectState || objectState.loading ? (
-                                <p className="containers-muted">Loading objects…</p>
-                              ) : objectState.list.length === 0 ? (
-                                <p className="containers-muted">
-                                  This bucket is empty. Upload a file to get started.
-                                </p>
-                              ) : (
-                                <div className="object-list">
-                                  {objectState.list.map((object) => (
-                                    <div className="object-row" key={object.key}>
+                          {bucketMissing[resource.id] && (
+                            <p className="resources-warning">
+                              Bucket “{bucket}” does not exist in this storage service. Create it
+                              to upload objects again.
+                            </p>
+                          )}
+
+                          <div className="resource-breadcrumb">
+                            <button
+                              type="button"
+                              className="resource-breadcrumb-link"
+                              onClick={() => void loadObjects(resource, '', [])}
+                              disabled={list.loading}
+                            >
+                              {bucket}
+                            </button>
+                            {prefixSegments.map((segment, index) => {
+                              const prefix = `${prefixSegments.slice(0, index + 1).join('/')}/`
+                              return (
+                                <span key={prefix}>
+                                  <span className="resource-breadcrumb-sep">/</span>
+                                  <button
+                                    type="button"
+                                    className="resource-breadcrumb-link"
+                                    onClick={() => void loadObjects(resource, prefix, [])}
+                                    disabled={list.loading}
+                                  >
+                                    {segment}
+                                  </button>
+                                </span>
+                              )
+                            })}
+                          </div>
+
+                          <div
+                            className={`resource-upload-zone${dragActive[resource.id] ? ' drag-active' : ''}`}
+                            onDragOver={(event) => {
+                              event.preventDefault()
+                              if (!uploadBusy) {
+                                setDragActive((previous) => ({ ...previous, [resource.id]: true }))
+                              }
+                            }}
+                            onDragLeave={() =>
+                              setDragActive((previous) => ({ ...previous, [resource.id]: false }))
+                            }
+                            onDrop={(event) => handleDrop(resource, event)}
+                          >
+                            <p className="resources-note">
+                              Drag and drop a file here, or choose a file below. Uploads stream to
+                              the bucket in chunks and support cancellation.
+                            </p>
+                            <div className="resource-upload-row">
+                              <label className="containers-field">
+                                <span>Object key (optional)</span>
+                                <input
+                                  type="text"
+                                  aria-label="Object key"
+                                  value={keyInput}
+                                  onChange={(event) =>
+                                    setObjectKeyInputs((previous) => ({
+                                      ...previous,
+                                      [resource.id]: event.target.value
+                                    }))
+                                  }
+                                  placeholder={
+                                    browser.prefix ? `${browser.prefix}file.txt` : 'folder/file.txt'
+                                  }
+                                  spellCheck={false}
+                                  autoCapitalize="none"
+                                  autoCorrect="off"
+                                  disabled={uploadBusy}
+                                />
+                              </label>
+                              <label className="containers-field">
+                                <span>File</span>
+                                <input
+                                  key={fileInputNonces[resource.id] ?? 0}
+                                  type="file"
+                                  aria-label="Upload file"
+                                  onChange={(event) => {
+                                    const file = event.target.files?.[0] ?? null
+                                    setUploadFiles((previous) => ({
+                                      ...previous,
+                                      [resource.id]: file
+                                    }))
+                                  }}
+                                  disabled={uploadBusy}
+                                />
+                              </label>
+                              <button
+                                className="containers-btn primary small"
+                                type="button"
+                                onClick={() => void uploadObject(resource)}
+                                disabled={uploadBusy || !uploadFile || !running}
+                              >
+                                {uploadBusy ? 'Uploading…' : 'Upload object'}
+                              </button>
+                              {uploadBusy && (
+                                <button
+                                  className="containers-btn secondary small"
+                                  type="button"
+                                  onClick={() => void cancelUpload(resource)}
+                                >
+                                  Cancel upload
+                                </button>
+                              )}
+                            </div>
+                            {effectiveKey && (
+                              <p className="resources-muted-inline">
+                                Target key: <code>{effectiveKey}</code>
+                              </p>
+                            )}
+                            {upload?.active && (
+                              <div className="resource-progress-wrap">
+                                <div className="resource-progress-head">
+                                  <span>Uploading “{upload.fileName}”…</span>
+                                  <span>{formatProgress(upload.received, upload.total)}</span>
+                                </div>
+                                <div className="resource-progress">
+                                  <div
+                                    className="resource-progress-bar"
+                                    style={{
+                                      width: `${progressPercent(upload.received, upload.total)}%`
+                                    }}
+                                  />
+                                </div>
+                              </div>
+                            )}
+                          </div>
+
+                          {list.error && (
+                            <p className="containers-error" role="alert">
+                              {list.error}
+                            </p>
+                          )}
+
+                          {list.loading ? (
+                            <p className="containers-muted">Loading objects…</p>
+                          ) : !list.error &&
+                            list.objects.length === 0 &&
+                            list.prefixes.length === 0 ? (
+                            <p className="containers-muted">
+                              This prefix is empty. Upload a file to get started.
+                            </p>
+                          ) : (
+                            <div className="object-list">
+                              {list.prefixes.map((prefix) => (
+                                <div className="object-row" key={`prefix:${prefix}`}>
+                                  <div className="object-info">
+                                    <b>{prefix}</b>
+                                    <small>prefix · folder-like view</small>
+                                  </div>
+                                  <div className="bucket-actions">
+                                    <button
+                                      className="containers-btn secondary small"
+                                      type="button"
+                                      onClick={() => void loadObjects(resource, prefix, [])}
+                                      disabled={list.loading}
+                                    >
+                                      Open
+                                    </button>
+                                  </div>
+                                </div>
+                              ))}
+                              {list.objects.map((object) => {
+                                const inspectKey = `${resource.id}:${object.key}`
+                                const inspect = inspectStates[inspectKey]
+                                return (
+                                  <div className="resource-object-item" key={object.key}>
+                                    <div className="object-row">
                                       <div className="object-info">
                                         <b>{object.key}</b>
                                         <small>
@@ -1436,27 +1929,114 @@ export function StorageView(): React.JSX.Element {
                                           className="containers-btn secondary small"
                                           type="button"
                                           onClick={() =>
-                                            void downloadObject(resource, selectedBucket, object.key)
+                                            void inspectObject(resource, object.key)
                                           }
-                                          disabled={objectBusy}
+                                          disabled={objectIsBusy || downloadBusy}
+                                        >
+                                          Inspect
+                                        </button>
+                                        <button
+                                          className="containers-btn secondary small"
+                                          type="button"
+                                          onClick={() =>
+                                            void startDownload(resource, object.key)
+                                          }
+                                          disabled={objectIsBusy || downloadBusy}
                                         >
                                           Download
                                         </button>
                                         <button
                                           className="containers-btn secondary small"
                                           type="button"
-                                          onClick={() =>
-                                            void deleteObject(resource, selectedBucket, object.key)
-                                          }
-                                          disabled={objectBusy}
+                                          onClick={() => void deleteObject(resource, object.key)}
+                                          disabled={objectIsBusy || downloadBusy}
                                         >
-                                          Delete object
+                                          Delete
                                         </button>
                                       </div>
                                     </div>
-                                  ))}
-                                </div>
-                              )}
+                                    {inspect && (
+                                      <div className="resource-inspect-panel">
+                                        {inspect.loading ? (
+                                          <p className="containers-muted">Inspecting object…</p>
+                                        ) : inspect.error ? (
+                                          <p className="containers-error">{inspect.error}</p>
+                                        ) : inspect.data ? (
+                                          <dl className="resource-inspect-facts">
+                                            <div>
+                                              <dt>Size</dt>
+                                              <dd>{formatBytes(inspect.data.size)}</dd>
+                                            </div>
+                                            <div>
+                                              <dt>Content type</dt>
+                                              <dd>{inspect.data.contentType ?? '—'}</dd>
+                                            </div>
+                                            <div>
+                                              <dt>ETag</dt>
+                                              <dd>{inspect.data.etag ?? '—'}</dd>
+                                            </div>
+                                            <div>
+                                              <dt>Last modified</dt>
+                                              <dd>
+                                                {inspect.data.lastModified
+                                                  ? new Date(
+                                                      inspect.data.lastModified
+                                                    ).toLocaleString()
+                                                  : '—'}
+                                              </dd>
+                                            </div>
+                                          </dl>
+                                        ) : null}
+                                        <button
+                                          className="containers-btn secondary small"
+                                          type="button"
+                                          onClick={() => closeInspect(resource.id, object.key)}
+                                        >
+                                          Close
+                                        </button>
+                                      </div>
+                                    )}
+                                  </div>
+                                )
+                              })}
+                            </div>
+                          )}
+
+                          {(browser.tokens.length > 0 || list.isTruncated) && (
+                            <div className="resource-pagination">
+                              <button
+                                className="containers-btn secondary small"
+                                type="button"
+                                onClick={() => {
+                                  if (browser.tokens.length === 0) return
+                                  void loadObjects(
+                                    resource,
+                                    browser.prefix,
+                                    browser.tokens.slice(0, -1)
+                                  )
+                                }}
+                                disabled={list.loading || browser.tokens.length === 0}
+                              >
+                                Previous
+                              </button>
+                              <span className="resources-muted-inline">
+                                Page {browser.tokens.length + 1}
+                                {list.isTruncated ? ' · more results available' : ' · end'}
+                              </span>
+                              <button
+                                className="containers-btn secondary small"
+                                type="button"
+                                onClick={() => {
+                                  if (!list.nextToken) return
+                                  void loadObjects(resource, browser.prefix, [
+                                    ...browser.tokens,
+                                    list.nextToken
+                                  ])
+                                }}
+                                disabled={list.loading || !list.nextToken}
+                              >
+                                Next
+                              </button>
                             </div>
                           )}
                         </div>

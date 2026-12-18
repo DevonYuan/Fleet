@@ -22,7 +22,18 @@ import type {
   DatabaseBackupOperationResult,
   DatabaseBackupRequest,
   DatabaseBackupRestoreRequest,
+  DatabaseBackupTransferRequest,
+  DatabaseBackupTransferResult,
   DatabaseBackupVerifyRequest,
+  DatabaseRoleCreateRequest,
+  DatabaseRoleDeleteRequest,
+  DatabaseRoleOperationResult,
+  DatabaseRoleUpdateRequest,
+  DatabaseRolesResult,
+  DatabaseTablePreviewRequest,
+  DatabaseTablePreviewResult,
+  DatabaseTablesRequest,
+  DatabaseTablesResult,
   DeviceConnectionStatus,
   DeviceExecOptions,
   DeviceSnapshot,
@@ -60,14 +71,26 @@ import type {
   S3CreateBucketRequest,
   S3DeleteBucketRequest,
   S3DeleteObjectRequest,
+  S3DownloadCancelRequest,
+  S3DownloadProgressEvent,
+  S3DownloadStartRequest,
+  S3DownloadStartResult,
   S3GetObjectRequest,
   S3GetObjectResult,
+  S3HeadObjectRequest,
+  S3HeadObjectResult,
   S3ListBucketsResult,
   S3ListObjectsRequest,
   S3ListObjectsResult,
   S3OperationResult,
   S3PutObjectRequest,
   S3SaveObjectResult,
+  S3UploadCancelRequest,
+  S3UploadChunkRequest,
+  S3UploadChunkResult,
+  S3UploadFinishRequest,
+  S3UploadStartRequest,
+  S3UploadStartResult,
   SshConnectionOptions,
   SshDiscoveryResult,
   SshExecResult,
@@ -224,10 +247,35 @@ declare global {
       deleteDatabaseBackup: (
         request: DatabaseBackupDeleteRequest
       ) => Promise<DatabaseBackupOperationResult>
+      restoreDatabaseBackupToDevice: (
+        request: DatabaseBackupTransferRequest
+      ) => Promise<DatabaseBackupTransferResult>
+      listDatabaseTables: (request: DatabaseTablesRequest) => Promise<DatabaseTablesResult>
+      previewDatabaseTable: (
+        request: DatabaseTablePreviewRequest
+      ) => Promise<DatabaseTablePreviewResult>
+      listDatabaseRoles: (resourceId: string) => Promise<DatabaseRolesResult>
+      createDatabaseRole: (
+        request: DatabaseRoleCreateRequest
+      ) => Promise<DatabaseRoleOperationResult>
+      updateDatabaseRole: (
+        request: DatabaseRoleUpdateRequest
+      ) => Promise<DatabaseRoleOperationResult>
+      deleteDatabaseRole: (
+        request: DatabaseRoleDeleteRequest
+      ) => Promise<DatabaseRoleOperationResult>
       listS3Buckets: (resourceId: string) => Promise<S3ListBucketsResult>
       createS3Bucket: (request: S3CreateBucketRequest) => Promise<S3OperationResult>
       deleteS3Bucket: (request: S3DeleteBucketRequest) => Promise<S3OperationResult>
       listS3Objects: (request: S3ListObjectsRequest) => Promise<S3ListObjectsResult>
+      headS3Object: (request: S3HeadObjectRequest) => Promise<S3HeadObjectResult>
+      startS3Upload: (request: S3UploadStartRequest) => Promise<S3UploadStartResult>
+      writeS3UploadChunk: (request: S3UploadChunkRequest) => Promise<S3UploadChunkResult>
+      finishS3Upload: (request: S3UploadFinishRequest) => Promise<S3OperationResult>
+      cancelS3Upload: (request: S3UploadCancelRequest) => Promise<S3OperationResult>
+      startS3Download: (request: S3DownloadStartRequest) => Promise<S3DownloadStartResult>
+      cancelS3Download: (request: S3DownloadCancelRequest) => Promise<S3OperationResult>
+      onS3DownloadProgress: (callback: (event: S3DownloadProgressEvent) => void) => () => void
       putS3Object: (request: S3PutObjectRequest) => Promise<S3OperationResult>
       getS3Object: (request: S3GetObjectRequest) => Promise<S3GetObjectResult>
       saveS3Object: (request: S3GetObjectRequest) => Promise<S3SaveObjectResult>

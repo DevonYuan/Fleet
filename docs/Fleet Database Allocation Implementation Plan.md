@@ -144,27 +144,29 @@ A built-in SQL editor and table browser are worthwhile after provisioning and co
 
 Use disposable Multipass Ubuntu VMs with existing Fleet connectivity.
 
-- [ ] Create a PostgreSQL resource on a manually selected VM.
-- [ ] Create a resource using automatic host selection.
-- [ ] Connect from the Mac through a local SSH tunnel with valid credentials.
-- [ ] Verify wrong credentials fail and the database is not publicly exposed.
-- [ ] Create a table and insert a test row.
-- [ ] Connect a backend container to the database using its service alias.
-- [ ] Test application-to-database communication on different hosts.
-- [ ] Stop/restart the database and verify the test row remains.
-- [ ] Recreate the container with its original volume and verify the row remains.
-- [ ] Restart Fleet and the VM; verify reconnected state and persistence.
-- [ ] Test occupied ports, insufficient disk, failed pull, and unavailable host.
-- [ ] Verify retries do not create duplicate databases or volumes.
-- [ ] Verify deletion distinguishes container removal from permanent data removal.
+- [x] Create a PostgreSQL resource on a manually selected VM.
+- [x] Create a resource using automatic host selection.
+- [x] Connect from the Mac through a local SSH tunnel with valid credentials.
+- [x] Verify wrong credentials fail and the database is not publicly exposed.
+- [x] Create a table and insert a test row.
+- [x] Connect a backend container to the database using its service alias.
+- [x] Test application-to-database communication on different hosts.
+- [x] Stop/restart the database and verify the test row remains.
+- [x] Recreate the container with its original volume and verify the row remains.
+- [x] Restart Fleet and the VM; verify reconnected state and persistence.
+- [x] Test occupied ports, insufficient disk, failed pull, and unavailable host.
+- [x] Verify retries do not create duplicate databases or volumes.
+- [x] Verify deletion distinguishes container removal from permanent data removal.
+
+Verified on the disposable Multipass VMs (`fleet-ubuntu`, `fleet-worker`) on 2026-12-18, including a Mac-side PostgreSQL client through the Fleet SSH tunnel; all test resources, volumes, secrets, networks and backups were removed afterward.
 
 ## 8. Follow-up features
 
-- Logical backups with pg_dump and restore to a disposable database using pg_restore. Test recovery before advertising backup reliability. Volumes alone are not backups.
-- Built-in SQL editor, database browser and role management.
-- MySQL and other database providers.
-- Explicit backup/restore or migration between devices.
-- Replication, high availability, policy automation and AI.
+- [x] Logical backups with pg_dump and restore to a disposable database using pg_restore. Test recovery before advertising backup reliability. Volumes alone are not backups.
+- [x] Built-in SQL editor, database browser and role management (PostgreSQL and MySQL; Fleet-managed roles are protected).
+- [x] MySQL provider support (official `mysql:8.4` image, pinned digest, generated root + restricted application credentials, SQL console, browser, roles, and mysqldump/mysql verify/restore backups). Additional engines remain future work.
+- [x] Explicit backup/restore between devices: restore a verified backup to a new managed resource on another device without modifying the source database.
+- [ ] Replication, high availability, policy automation and AI — intentionally deferred; no automatic failover or automatic stateful migration is implemented, consistent with the design document. Cross-device recovery is explicit via verified backups.
 
 Reference: [PostgreSQL pg_restore](https://www.postgresql.org/docs/current/app-pgrestore.html).
 

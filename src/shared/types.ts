@@ -234,6 +234,7 @@ export interface ContainerConfig {
   volumes?: ContainerVolume[]
   restartPolicy?: ContainerRestartPolicy
   command?: string[]
+  entrypoint?: string
   network?: ContainerNetworkAttachment
   labels?: Record<string, string>
   healthcheck?: ContainerHealthCheck
@@ -737,7 +738,7 @@ export interface WorkloadUpdatedEvent {
   workloadId: string
 }
 
-export type ManagedResourceKind = 'postgres' | 's3'
+export type ManagedResourceKind = 'postgres' | 'mysql' | 's3'
 export type ManagedResourceAction =
   | 'start'
   | 'stop'
@@ -761,10 +762,15 @@ export interface PostgresResourceInfo {
   ready?: boolean
 }
 
+export type MysqlResourceInfo = PostgresResourceInfo
+
 export interface S3ResourceInfo {
   region: string
   accessKey: string
   secretKey: string
+  bucketName?: string
+  pathStyle: boolean
+  containerEndpoint?: string
   apiEndpoint?: string
   apiPort?: number
   consoleUrl?: string
@@ -800,11 +806,13 @@ export interface ManagedResourceView {
   createdAt: string
   updatedAt: string
   postgres?: PostgresResourceInfo
+  mysql?: MysqlResourceInfo
   s3?: S3ResourceInfo
 }
 
 export interface ResourceCreateDatabaseRequest {
   name: string
+  engine?: 'postgres' | 'mysql'
   databaseName?: string
   version?: number
   estimatedStorageGb?: number
@@ -819,7 +827,9 @@ export interface ResourceCreateDatabaseRequest {
 
 export interface ResourceCreateStorageRequest {
   name: string
-  deviceId: string
+  bucketName?: string
+  estimatedStorageGb?: number
+  deviceId?: string
   networkName?: string
   networkAlias?: string
   cpus?: number
@@ -914,6 +924,119 @@ export interface DatabaseBackupOperationResult {
   error?: string
 }
 
+export interface DatabaseBackupTransferRequest {
+  sourceResourceId: string
+  backupId: string
+  targetDeviceId: string
+  targetName: string
+  targetDatabaseName?: string
+  confirmed: boolean
+  confirmName: string
+}
+
+export interface DatabaseBackupTransferResult {
+  ok: boolean
+  resource?: ManagedResourceView
+  backup?: DatabaseBackupInfo
+  error?: string
+}
+
+export interface DatabaseTableInfo {
+  schema: string
+  name: string
+  type: string
+}
+
+export interface DatabaseTableColumn {
+  name: string
+  dataType: string
+  nullable?: boolean
+}
+
+export interface DatabaseTablePreview {
+  schema: string
+  name: string
+  columns: DatabaseTableColumn[]
+  rows: Record<string, string | null>[]
+  truncated: boolean
+}
+
+export interface DatabaseTablesRequest {
+  resourceId: string
+}
+
+export interface DatabaseTablesResult {
+  ok: boolean
+  tables: DatabaseTableInfo[]
+  error?: string
+}
+
+export interface DatabaseTablePreviewRequest {
+  resourceId: string
+  schema: string
+  table: string
+  limit?: number
+}
+
+export interface DatabaseTablePreviewResult {
+  ok: boolean
+  preview?: DatabaseTablePreview
+  error?: string
+}
+
+export interface DatabaseRoleInfo {
+  name: string
+  host?: string
+  managed: boolean
+  canLogin: boolean
+  superuser: boolean
+  createDb: boolean
+  createRole: boolean
+  connectionLimit?: number
+  memberOf?: string[]
+}
+
+export interface DatabaseRolesResult {
+  ok: boolean
+  roles: DatabaseRoleInfo[]
+  error?: string
+}
+
+export interface DatabaseRoleCreateRequest {
+  resourceId: string
+  name: string
+  password: string
+  canLogin?: boolean
+  createDb?: boolean
+  createRole?: boolean
+  superuser?: boolean
+}
+
+export interface DatabaseRoleUpdateRequest {
+  resourceId: string
+  name: string
+  host?: string
+  password?: string
+  canLogin?: boolean
+  createDb?: boolean
+  createRole?: boolean
+  superuser?: boolean
+  connectionLimit?: number
+}
+
+export interface DatabaseRoleDeleteRequest {
+  resourceId: string
+  name: string
+  host?: string
+  confirmed: boolean
+}
+
+export interface DatabaseRoleOperationResult {
+  ok: boolean
+  roles?: DatabaseRoleInfo[]
+  error?: string
+}
+
 export interface S3BucketInfo {
   name: string
   createdAt?: string
@@ -934,6 +1057,10 @@ export interface S3ListBucketsResult {
 export interface S3ListObjectsResult {
   ok: boolean
   objects: S3ObjectInfo[]
+  prefixes: string[]
+  isTruncated: boolean
+  nextContinuationToken?: string
+  keyCount?: number
   error?: string
 }
 
@@ -957,6 +1084,10 @@ export interface S3DeleteBucketRequest {
 export interface S3ListObjectsRequest {
   resourceId: string
   bucket: string
+  prefix?: string
+  delimiter?: string
+  continuationToken?: string
+  maxKeys?: number
 }
 
 export interface S3PutObjectRequest {
@@ -997,6 +1128,82 @@ export interface S3SaveObjectResult {
 
 export interface S3OperationResult {
   ok: boolean
+  error?: string
+}
+
+export interface S3HeadObjectRequest {
+  resourceId: string
+  bucket: string
+  key: string
+}
+
+export interface S3HeadObjectResult {
+  ok: boolean
+  size?: number
+  contentType?: string
+  etag?: string
+  lastModified?: string
+  error?: string
+}
+
+export interface S3UploadStartRequest {
+  resourceId: string
+  bucket: string
+  key: string
+  size: number
+  contentType?: string
+}
+
+export interface S3UploadStartResult {
+  ok: boolean
+  uploadId?: string
+  error?: string
+}
+
+export interface S3UploadChunkRequest {
+  uploadId: string
+  contentBase64: string
+}
+
+export interface S3UploadChunkResult {
+  ok: boolean
+  receivedBytes?: number
+  size?: number
+  error?: string
+}
+
+export interface S3UploadFinishRequest {
+  uploadId: string
+}
+
+export interface S3UploadCancelRequest {
+  uploadId: string
+}
+
+export interface S3DownloadStartRequest {
+  resourceId: string
+  bucket: string
+  key: string
+}
+
+export interface S3DownloadStartResult {
+  ok: boolean
+  downloadId?: string
+  error?: string
+}
+
+export interface S3DownloadCancelRequest {
+  downloadId: string
+}
+
+export interface S3DownloadProgressEvent {
+  downloadId: string
+  resourceId: string
+  state: 'progress' | 'done' | 'error'
+  receivedBytes: number
+  totalBytes?: number
+  path?: string
+  size?: number
   error?: string
 }
 

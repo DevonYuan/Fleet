@@ -23,7 +23,18 @@ import type {
   DatabaseBackupOperationResult,
   DatabaseBackupRequest,
   DatabaseBackupRestoreRequest,
+  DatabaseBackupTransferRequest,
+  DatabaseBackupTransferResult,
   DatabaseBackupVerifyRequest,
+  DatabaseRoleCreateRequest,
+  DatabaseRoleDeleteRequest,
+  DatabaseRoleOperationResult,
+  DatabaseRoleUpdateRequest,
+  DatabaseRolesResult,
+  DatabaseTablePreviewRequest,
+  DatabaseTablePreviewResult,
+  DatabaseTablesRequest,
+  DatabaseTablesResult,
   DeviceConnectionStatus,
   DeviceExecOptions,
   DeviceSnapshot,
@@ -61,14 +72,26 @@ import type {
   S3CreateBucketRequest,
   S3DeleteBucketRequest,
   S3DeleteObjectRequest,
+  S3DownloadCancelRequest,
+  S3DownloadProgressEvent,
+  S3DownloadStartRequest,
+  S3DownloadStartResult,
   S3GetObjectRequest,
   S3GetObjectResult,
+  S3HeadObjectRequest,
+  S3HeadObjectResult,
   S3ListBucketsResult,
   S3ListObjectsRequest,
   S3ListObjectsResult,
   S3OperationResult,
   S3PutObjectRequest,
   S3SaveObjectResult,
+  S3UploadCancelRequest,
+  S3UploadChunkRequest,
+  S3UploadChunkResult,
+  S3UploadFinishRequest,
+  S3UploadStartRequest,
+  S3UploadStartResult,
   SshConnectionOptions,
   SshDiscoveryResult,
   SshExecResult,
@@ -305,6 +328,30 @@ const fleet = {
     request: DatabaseBackupDeleteRequest
   ): Promise<DatabaseBackupOperationResult> =>
     ipcRenderer.invoke('resources:delete-backup', request),
+  restoreDatabaseBackupToDevice: (
+    request: DatabaseBackupTransferRequest
+  ): Promise<DatabaseBackupTransferResult> =>
+    ipcRenderer.invoke('resources:restore-backup-to-device', request),
+  listDatabaseTables: (request: DatabaseTablesRequest): Promise<DatabaseTablesResult> =>
+    ipcRenderer.invoke('resources:list-tables', request),
+  previewDatabaseTable: (
+    request: DatabaseTablePreviewRequest
+  ): Promise<DatabaseTablePreviewResult> =>
+    ipcRenderer.invoke('resources:preview-table', request),
+  listDatabaseRoles: (resourceId: string): Promise<DatabaseRolesResult> =>
+    ipcRenderer.invoke('resources:list-roles', resourceId),
+  createDatabaseRole: (
+    request: DatabaseRoleCreateRequest
+  ): Promise<DatabaseRoleOperationResult> =>
+    ipcRenderer.invoke('resources:create-role', request),
+  updateDatabaseRole: (
+    request: DatabaseRoleUpdateRequest
+  ): Promise<DatabaseRoleOperationResult> =>
+    ipcRenderer.invoke('resources:update-role', request),
+  deleteDatabaseRole: (
+    request: DatabaseRoleDeleteRequest
+  ): Promise<DatabaseRoleOperationResult> =>
+    ipcRenderer.invoke('resources:delete-role', request),
   listS3Buckets: (resourceId: string): Promise<S3ListBucketsResult> =>
     ipcRenderer.invoke('resources:list-buckets', resourceId),
   createS3Bucket: (request: S3CreateBucketRequest): Promise<S3OperationResult> =>
@@ -313,6 +360,29 @@ const fleet = {
     ipcRenderer.invoke('resources:delete-bucket', request),
   listS3Objects: (request: S3ListObjectsRequest): Promise<S3ListObjectsResult> =>
     ipcRenderer.invoke('resources:list-objects', request),
+  headS3Object: (request: S3HeadObjectRequest): Promise<S3HeadObjectResult> =>
+    ipcRenderer.invoke('resources:head-object', request),
+  startS3Upload: (request: S3UploadStartRequest): Promise<S3UploadStartResult> =>
+    ipcRenderer.invoke('resources:start-upload', request),
+  writeS3UploadChunk: (request: S3UploadChunkRequest): Promise<S3UploadChunkResult> =>
+    ipcRenderer.invoke('resources:upload-chunk', request),
+  finishS3Upload: (request: S3UploadFinishRequest): Promise<S3OperationResult> =>
+    ipcRenderer.invoke('resources:finish-upload', request),
+  cancelS3Upload: (request: S3UploadCancelRequest): Promise<S3OperationResult> =>
+    ipcRenderer.invoke('resources:cancel-upload', request),
+  startS3Download: (request: S3DownloadStartRequest): Promise<S3DownloadStartResult> =>
+    ipcRenderer.invoke('resources:start-download', request),
+  cancelS3Download: (request: S3DownloadCancelRequest): Promise<S3OperationResult> =>
+    ipcRenderer.invoke('resources:cancel-download', request),
+  onS3DownloadProgress: (
+    callback: (event: S3DownloadProgressEvent) => void
+  ): (() => void) => {
+    const listener = (_event: IpcRendererEvent, progress: S3DownloadProgressEvent): void => {
+      callback(progress)
+    }
+    ipcRenderer.on('resources:s3-download-progress', listener)
+    return () => ipcRenderer.removeListener('resources:s3-download-progress', listener)
+  },
   putS3Object: (request: S3PutObjectRequest): Promise<S3OperationResult> =>
     ipcRenderer.invoke('resources:put-object', request),
   getS3Object: (request: S3GetObjectRequest): Promise<S3GetObjectResult> =>

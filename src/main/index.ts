@@ -1,6 +1,6 @@
 import { app, BrowserWindow, ipcMain, shell, type WebContents } from 'electron'
 import { join } from 'node:path'
-import type { ActivityListResult, AiConfigResult, AiModelListResult, AiSaveConfigRequest, AiTestRequest, AiTestResult, AppInfo, ComposeProject, ComposeProjectDeployRequest, ContainerActionRequest, ContainerConfig, ContainerInspectResult, ContainerListResult, ContainerLogsResult, ContainerPortPublishRequest, ContainerPortPublishResult, ContainerStats, CreatePolicyRequest, DatabaseBackupDeleteRequest, DatabaseBackupListResult, DatabaseBackupOperationResult, DatabaseBackupRequest, DatabaseBackupRestoreRequest, DatabaseBackupVerifyRequest, DeviceConnectionStatus, DeviceExecRequest, DeviceSnapshot, DockerEnvironment, DockerOperationResult, ImageTransferResult, LocalDeviceInfo, LocalDockerImageListResult, LocalTunnelInfo, OverlayNetworkCreateRequest, OverlayNetworkCreateResult, OverlayNetworkListResult, OverlayNetworkRemoveRequest, OverlayNetworkRemoveResult, PairedDevice, PairedDeviceRemovalResult, PoliciesOverviewResult, PolicyOperationResult, PolicyTranslationRequest, PolicyTranslationResult, PostgresSqlRequest, PostgresSqlResult, ProjectActionRequest, ProjectDeployResult, ProjectLogsResult, ProjectOperationResult, ProjectStatusResult, ResourceActionRequest, ResourceCreateDatabaseRequest, ResourceCreateResult, ResourceCreateStorageRequest, ResourceOperationResult, ResourcesOverviewResult, S3CreateBucketRequest, S3DeleteBucketRequest, S3DeleteObjectRequest, S3GetObjectRequest, S3GetObjectResult, S3ListBucketsResult, S3ListObjectsRequest, S3ListObjectsResult, S3OperationResult, S3PutObjectRequest, S3SaveObjectResult, SshConnectionOptions, SshDiscoveryResult, SshExecResult, SshPairProgress, SshPairRequest, SshPairResult, SshServerStatus, SshServerToggleResult, SshStatus, SshTestResult, SwarmInfo, SwarmInitRequest, SwarmInitResult, SwarmJoinRequest, SwarmJoinResult, SwarmJoinRole, SwarmJoinTokenResult, SwarmLeaveRequest, SwarmLeaveResult, SwarmNodeRemoveRequest, SwarmNodeRemoveResult, TunnelCloseResult, TunnelOpenResult, UpdatePolicyRequest, WorkloadActionRequest, WorkloadCreateRequest, WorkloadCreateResult, WorkloadDiagnosisRequest, WorkloadDiagnosisResult, WorkloadOperationResult, WorkloadUpdatedEvent, WorkloadsOverviewResult } from '../shared/types'
+import type { ActivityListResult, AiConfigResult, AiModelListResult, AiSaveConfigRequest, AiTestRequest, AiTestResult, AppInfo, ComposeProject, ComposeProjectDeployRequest, ContainerActionRequest, ContainerConfig, ContainerInspectResult, ContainerListResult, ContainerLogsResult, ContainerPortPublishRequest, ContainerPortPublishResult, ContainerStats, CreatePolicyRequest, DatabaseBackupDeleteRequest, DatabaseBackupListResult, DatabaseBackupOperationResult, DatabaseBackupRequest, DatabaseBackupRestoreRequest, DatabaseBackupTransferRequest, DatabaseBackupTransferResult, DatabaseBackupVerifyRequest, DatabaseRoleCreateRequest, DatabaseRoleDeleteRequest, DatabaseRoleOperationResult, DatabaseRoleUpdateRequest, DatabaseRolesResult, DatabaseTablePreviewRequest, DatabaseTablePreviewResult, DatabaseTablesRequest, DatabaseTablesResult, DeviceConnectionStatus, DeviceExecRequest, DeviceSnapshot, DockerEnvironment, DockerOperationResult, ImageTransferResult, LocalDeviceInfo, LocalDockerImageListResult, LocalTunnelInfo, OverlayNetworkCreateRequest, OverlayNetworkCreateResult, OverlayNetworkListResult, OverlayNetworkRemoveRequest, OverlayNetworkRemoveResult, PairedDevice, PairedDeviceRemovalResult, PoliciesOverviewResult, PolicyOperationResult, PolicyTranslationRequest, PolicyTranslationResult, PostgresSqlRequest, PostgresSqlResult, ProjectActionRequest, ProjectDeployResult, ProjectLogsResult, ProjectOperationResult, ProjectStatusResult, ResourceActionRequest, ResourceCreateDatabaseRequest, ResourceCreateResult, ResourceCreateStorageRequest, ResourceOperationResult, ResourcesOverviewResult, S3CreateBucketRequest, S3DeleteBucketRequest, S3DeleteObjectRequest, S3DownloadCancelRequest, S3DownloadProgressEvent, S3DownloadStartRequest, S3DownloadStartResult, S3GetObjectRequest, S3GetObjectResult, S3HeadObjectRequest, S3HeadObjectResult, S3ListBucketsResult, S3ListObjectsRequest, S3ListObjectsResult, S3OperationResult, S3PutObjectRequest, S3SaveObjectResult, S3UploadCancelRequest, S3UploadChunkRequest, S3UploadChunkResult, S3UploadFinishRequest, S3UploadStartRequest, S3UploadStartResult, SshConnectionOptions, SshDiscoveryResult, SshExecResult, SshPairProgress, SshPairRequest, SshPairResult, SshServerStatus, SshServerToggleResult, SshStatus, SshTestResult, SwarmInfo, SwarmInitRequest, SwarmInitResult, SwarmJoinRequest, SwarmJoinResult, SwarmJoinRole, SwarmJoinTokenResult, SwarmLeaveRequest, SwarmLeaveResult, SwarmNodeRemoveRequest, SwarmNodeRemoveResult, TunnelCloseResult, TunnelOpenResult, UpdatePolicyRequest, WorkloadActionRequest, WorkloadCreateRequest, WorkloadCreateResult, WorkloadDiagnosisRequest, WorkloadDiagnosisResult, WorkloadOperationResult, WorkloadUpdatedEvent, WorkloadsOverviewResult } from '../shared/types'
 import { listActivity } from './activity'
 import {
   diagnoseWorkloadService,
@@ -63,24 +63,38 @@ import {
   updatePolicy
 } from './policies'
 import {
+  cancelS3Download,
+  cancelS3Upload,
   createDatabaseBackup,
   createDatabaseResource,
+  createDatabaseRole,
   createS3Bucket,
   createStorageResource,
   deleteDatabaseBackup,
+  deleteDatabaseRole,
   deleteS3Bucket,
   deleteS3Object,
+  finishS3Upload,
   getResourcesOverview,
   getS3Object,
+  headS3Object,
   listDatabaseBackups,
+  listDatabaseRoles,
+  listDatabaseTables,
   listS3Buckets,
   listS3Objects,
   performResourceAction,
+  previewDatabaseTable,
   putS3Object,
   restoreDatabaseBackup,
+  restoreDatabaseBackupToDevice,
   runPostgresSql,
   saveS3Object,
-  verifyDatabaseBackup
+  startS3Download,
+  startS3Upload,
+  updateDatabaseRole,
+  verifyDatabaseBackup,
+  writeS3UploadChunk
 } from './resources'
 import { execOverSsh, getSshStatus, testSshConnection } from './ssh'
 import { revokeSshConnections } from './ssh-connections'
@@ -441,6 +455,40 @@ function registerIpcHandlers(): void {
       deleteDatabaseBackup(request)
   )
   ipcMain.handle(
+    'resources:restore-backup-to-device',
+    (_event, request: DatabaseBackupTransferRequest): Promise<DatabaseBackupTransferResult> =>
+      restoreDatabaseBackupToDevice(request)
+  )
+  ipcMain.handle(
+    'resources:list-tables',
+    (_event, request: DatabaseTablesRequest): Promise<DatabaseTablesResult> =>
+      listDatabaseTables(request)
+  )
+  ipcMain.handle(
+    'resources:preview-table',
+    (_event, request: DatabaseTablePreviewRequest): Promise<DatabaseTablePreviewResult> =>
+      previewDatabaseTable(request)
+  )
+  ipcMain.handle(
+    'resources:list-roles',
+    (_event, resourceId: string): Promise<DatabaseRolesResult> => listDatabaseRoles(resourceId)
+  )
+  ipcMain.handle(
+    'resources:create-role',
+    (_event, request: DatabaseRoleCreateRequest): Promise<DatabaseRoleOperationResult> =>
+      createDatabaseRole(request)
+  )
+  ipcMain.handle(
+    'resources:update-role',
+    (_event, request: DatabaseRoleUpdateRequest): Promise<DatabaseRoleOperationResult> =>
+      updateDatabaseRole(request)
+  )
+  ipcMain.handle(
+    'resources:delete-role',
+    (_event, request: DatabaseRoleDeleteRequest): Promise<DatabaseRoleOperationResult> =>
+      deleteDatabaseRole(request)
+  )
+  ipcMain.handle(
     'resources:list-buckets',
     (_event, resourceId: string): Promise<S3ListBucketsResult> => listS3Buckets(resourceId)
   )
@@ -456,6 +504,45 @@ function registerIpcHandlers(): void {
     'resources:list-objects',
     (_event, request: S3ListObjectsRequest): Promise<S3ListObjectsResult> =>
       listS3Objects(request)
+  )
+  ipcMain.handle(
+    'resources:head-object',
+    (_event, request: S3HeadObjectRequest): Promise<S3HeadObjectResult> =>
+      headS3Object(request)
+  )
+  ipcMain.handle(
+    'resources:start-upload',
+    (_event, request: S3UploadStartRequest): Promise<S3UploadStartResult> =>
+      startS3Upload(request)
+  )
+  ipcMain.handle(
+    'resources:upload-chunk',
+    (_event, request: S3UploadChunkRequest): Promise<S3UploadChunkResult> =>
+      writeS3UploadChunk(request)
+  )
+  ipcMain.handle(
+    'resources:finish-upload',
+    (_event, request: S3UploadFinishRequest): Promise<S3OperationResult> =>
+      finishS3Upload(request)
+  )
+  ipcMain.handle(
+    'resources:cancel-upload',
+    (_event, request: S3UploadCancelRequest): Promise<S3OperationResult> =>
+      cancelS3Upload(request)
+  )
+  ipcMain.handle(
+    'resources:start-download',
+    (event, request: S3DownloadStartRequest): Promise<S3DownloadStartResult> =>
+      startS3Download(request, (progress: S3DownloadProgressEvent) => {
+        if (!event.sender.isDestroyed()) {
+          event.sender.send('resources:s3-download-progress', progress)
+        }
+      })
+  )
+  ipcMain.handle(
+    'resources:cancel-download',
+    (_event, request: S3DownloadCancelRequest): Promise<S3OperationResult> =>
+      cancelS3Download(request)
   )
   ipcMain.handle(
     'resources:put-object',

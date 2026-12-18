@@ -829,6 +829,15 @@ export async function createContainer(
   const imageError = validateImage(image)
   if (imageError) return { ok: false, error: imageError }
 
+  let entrypoint: string | undefined
+  if (config.entrypoint !== undefined) {
+    const trimmed = config.entrypoint.trim()
+    if (!/^\/[A-Za-z0-9._/-]+$/.test(trimmed) || trimmed.includes('..')) {
+      return { ok: false, error: 'Container entrypoint must be a valid absolute path.' }
+    }
+    entrypoint = trimmed
+  }
+
   let cpus: number | undefined
   if (config.cpus !== undefined) {
     if (!Number.isFinite(config.cpus) || config.cpus <= 0 || config.cpus > 1024) {
@@ -932,6 +941,7 @@ export async function createContainer(
     args.push('-p', `127.0.0.1::${autoContainerPort}/tcp`)
   }
   for (const volumeSpec of volumesResult.specs ?? []) args.push('-v', volumeSpec)
+  if (entrypoint) args.push('--entrypoint', entrypoint)
 
   args.push(image)
 

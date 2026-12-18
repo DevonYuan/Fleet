@@ -381,39 +381,111 @@ ssh -i ~/.ssh/fleet_multipass_ed25519 fleet@192.168.252.2 \
    - Click **Delete data** for the database: in addition to the container, volume
      and secrets, Fleet removes the local `backups/<resource-id>/` directory.
 
-### Object storage
+### Browser, roles, MySQL and cross-device restore
+
+1. **Database browser** (PostgreSQL and MySQL):
+   - Open **Databases**, create a resource with engine `PostgreSQL` or `MySQL`
+     (official `postgres:17-alpine` / `mysql:8.4`), and create a table with a row
+     in the SQL console.
+   - Open **Browser**: the table appears with schema/name/type. Click it; the
+     preview shows columns and up to 50 rows (with a `first 50` marker when
+     truncated).
+2. **Role management**:
+   - Open **Roles**: `fleet_admin`/`fleet_app` (PostgreSQL) and
+     `root`/`fleet_app` (MySQL) are marked `Fleet-managed` and cannot be edited
+     or deleted here.
+   - Create a role/user with a password (PostgreSQL also supports login,
+     createdb, createrole and superuser flags; MySQL grants database-level
+     privileges). Set a new password, verify login credentials as needed, then
+     delete the role and confirm it disappears.
+3. **MySQL provider**:
+   - Provision `s8-mysql` with engine `MySQL`, database `mydb`, version 8.4 on
+     automatic placement. Confirm the card shows `MySQL 8.4`, `running
+     (healthy)`, application user `fleet_app`, loopback-only publication and
+     `mysql://…` connection strings after **Connect tunnel**.
+   - Run SQL, **Test connection**, stop/start/recreate, create a backup,
+     verify/restore it (pre-restore safety backup), and delete resources.
+   - Confirm `docker inspect` shows no plaintext passwords in the container
+     environment and the MySQL secret files are mode 0600 under
+     `~/.fleet/secrets/<resource-id>/`.
+4. **Cross-device restore / explicit migration**:
+   - Create a verified backup on a database placed on `fleet-ubuntu`.
+   - In **Backups**, click **Restore to device…**, select `fleet-worker`, enter a
+     new resource name, type the exact source resource name to confirm, and
+     click **Create restored resource**.
+   - Confirm the new resource is created `running (healthy)` on the worker, its
+     SQL console returns the source rows, and the source resource is unchanged.
+   - Both PostgreSQL and MySQL transfers work; clean up the source and restored
+     resources afterward.
+
+### Object storage (SeaweedFS bucket allocation)
 
 1. Open **Storage**:
-   - Enter a name such as `app-storage`, select `fleet-ubuntu`, choose
-     `fleet-res-net` with alias `s3`, and click **Create MinIO object storage**.
-   - Wait for `running (healthy)`. Confirm the card shows the region
-     (`us-east-1`), access/secret keys, S3 API endpoint
-     (`http://localhost:<tunnel>`), console URL and CLI example.
-   - Click **Buckets & objects**, create a bucket such as `test-bucket`, open
-     it, choose a file and upload it under a key such as `docs/hello.txt`.
-   - Confirm the object appears, use **Download** to verify it, then click
-     **Recreate** and confirm.
-   - Reopen/reload the bucket: the object must still exist with the same
-     content (also verifiable through the S3 API client from the UI).
-2. Connect an application container on the overlay network:
+   - Enter a storage name such as `app-storage`, bucket name `fleet-media`,
+     estimated capacity `2` GB, and leave **Target device** on **Auto** (or
+     select `fleet-ubuntu`). Optionally choose the project overlay network
+     with alias `storage`.
+   - Wait for `running (healthy)`. Confirm the card shows bucket `fleet-media`,
+     region `us-east-1`, application access key, secret key hidden until
+     **Reveal**, local S3 endpoint (`http://localhost:<tunnel>`), loopback port
+     in `18333–18433`, and optional project-network endpoint
+     `http://storage:8333`.
+   - On the VM verify `fleet-s3-<slug>`, `fleet-s3-<slug>-gw` and
+     `fleet-s3-<slug>-proxy` are running; the core and gateway are only on
+     `fleet-s3-<slug>-net`, the proxy has the project alias and the only
+     published port is `127.0.0.1:<port>->8333`. Credentials live in mode 0600
+     `~/.fleet/secrets/<resource-id>/s3.json`; container environment and args
+     contain no keys, and the UI never receives the admin key.
+2. Browse files:
+   - Click **Browse files**, upload a file under key `docs/hello.txt` (drag and
+     drop or file picker), confirm progress completes, then **Inspect**,
+     **Download** and verify the downloaded content (SHA-256) and permissions.
+   - Open the `docs/` prefix, navigate the breadcrumb back to the bucket, and
+     confirm pagination with more than 100 objects (Next/Previous).
+   - Start a large upload and **Cancel upload**; confirm the object is absent
+     and `~/Library/Application Support/Fleet/tmp-uploads` is empty. Start a
+     large download and **Cancel download**; confirm no `.part` or final file
+     remains in Downloads.
+3. Authentication and endpoint isolation:
+   - Using the Mac endpoint and application credentials, confirm signed
+     list/put/get/head/delete works, while unauthenticated calls (no or wrong
+     keys), unauthorized bucket operations and app credential bucket creation
+     fail.
+   - Confirm from the Mac that VM ports `18333`, `8333`, `9333`, `8888`,
+     `9340` and `12535` are closed, and `ss -ltn` on the VM shows only the
+     proxy port on `127.0.0.1`.
+4. Connect an application container on the other VM (project overlay network):
 
 ```bash
-docker run --rm --network fleet-res-net --entrypoint sh bitnamilegacy/minio:latest -c \
-  'mc alias set app http://s3:9000 <accessKey> <secretKey> >/dev/null && mc ls app/test-bucket'
+docker run -d --name storage-backend --network fleet-storage-net \
+  --network-alias backend --entrypoint sh chrislusf/seaweedfs:4.58 -c 'sleep 600'
+docker exec storage-backend sh -c '\
+  curl --aws-sigv4 "aws:amz:us-east-1:s3" --user <accessKey>:<secretKey> \
+  -X PUT --data "from worker" -H "Content-Type: text/plain" \
+  http://storage:8333/fleet-media/from-worker.txt && \
+  curl --aws-sigv4 "aws:amz:us-east-1:s3" --user <accessKey>:<secretKey> \
+  http://storage:8333/fleet-media/from-worker.txt'
 ```
 
-`mc` should list `test-bucket`.
-
-3. Deletion authorization and cleanup:
-   - Try deleting a non-empty bucket: the operation fails with
-     `BucketNotEmpty`.
-   - Delete the object (**Delete object**, confirm), then delete the bucket:
-     first type a wrong bucket name in the inline confirmation and confirm it is
-     rejected, then type the exact bucket name.
-   - Click **Delete data**: typing the wrong name must be rejected inline;
-     typing the exact resource name deletes the container and persistent
-     volume. Verify `docker ps -a` and `docker volume ls` no longer show the
-     `fleet-s3-*` resources.
+The upload, list and download should work through `storage:8333`; `storage:18333`
+and the gateway/core hostnames must be unreachable from the project network.
+5. Lifecycle, safeguards and failures:
+   - **Recreate**, **Stop**, **Start** and **Remove instance (keep data)** then
+     **Recreate**: objects survive every path; `Remove instance` removes
+     containers and backend network but keeps the volume.
+   - Try **Delete empty bucket** on a non-empty bucket: it is refused. Delete
+     the object, then delete the bucket using typed confirmation; recreate it
+     with **Create bucket**.
+   - **Delete data & resource** rejects a wrong typed name; the exact name
+     removes containers, volume, backend network, secret files and the record.
+   - Edge paths: capacity above free disk is rejected before provisioning; an
+     occupied loopback port is skipped; filling `18333–18433` fails with a
+     clear error and no leftovers; blocking Docker Hub fails the pull cleanly;
+     stopping `fleet-worker` marks its allocation `offline` and reconnecting
+     recovers it; restarting Fleet and a VM reopens tunnels and preserves
+     objects.
+   - Clean up test containers, resources, the overlay network and downloaded
+     test files.
 
 ## Phase 7 verification (policies and optional local AI)
 
