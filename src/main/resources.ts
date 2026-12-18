@@ -2,11 +2,9 @@ import { app, safeStorage } from 'electron'
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import http from 'node:http'
-import { dirname, join } from 'node:path'
+import { dirname, join, posix } from 'node:path'
 import type {
   ContainerConfig,
-  ContainerEnvVar,
-  ContainerVolume,
   ManagedResourceKind,
   ManagedResourceView,
   PostgresSqlRequest,
@@ -37,29 +35,71 @@ import {
   execDocker,
   getDockerEnvironment
 } from './docker'
-import { getDeviceStatus } from './device-connections'
+import { execOnDevice, getDeviceStatus } from './device-connections'
 import { getPairedDeviceById } from './paired-devices'
 import { checkResourcePolicies } from './policies'
 import { logActivity } from './activity'
-import { openTunnel } from './ssh-tunnels'
+import { closeTunnel, listTunnels, openTunnel } from './ssh-tunnels'
+import { removeRemoteSecretDir, writeRemoteSecretFiles } from './remote-files'
+import { selectResourcePlacement } from './orchestrator'
+import { shellQuote } from './shell'
 
 const RESOURCE_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/
 const NETWORK_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/
 const NETWORK_ALIAS_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/
+const DATABASE_NAME_PATTERN = /^[a-z_][a-z0-9_]{0,62}$/
 const BUCKET_NAME_PATTERN = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/
-const POSTGRES_IMAGE = 'postgres:16-alpine'
 const MINIO_IMAGE = 'bitnamilegacy/minio:latest'
 const S3_REGION = 'us-east-1'
-const POSTGRES_DATA_PATH = '/var/lib/postgresql/data'
 const MINIO_DATA_PATH = '/bitnami/minio/data'
-const POSTGRES_USERNAME = 'fleet'
+const POSTGRES_DEFAULT_VERSION = 17
+const POSTGRES_SUPPORTED_VERSIONS = new Set([17])
+const POSTGRES_SUPPORTED_ARCHES = ['amd64', 'arm64']
+const POSTGRES_ADMIN_USERNAME = 'fleet_admin'
+const POSTGRES_APP_USERNAME = 'fleet_app'
+const POSTGRES_SECRETS_PATH = '/run/secrets'
+const POSTGRES_PASSWORD_FILE = `${POSTGRES_SECRETS_PATH}/postgres-password`
+const POSTGRES_PGPASS_FILE = `${POSTGRES_SECRETS_PATH}/app.pgpass`
+const MIN_REMOTE_PORT = 15432
+const MAX_REMOTE_PORT = 15532
+const DEFAULT_ESTIMATED_STORAGE_GB = 2
+const STORAGE_HEADROOM_GB = 0.5
 const READY_TIMEOUT_MS = 120_000
 const READY_POLL_MS = 1000
+const IMAGE_PULL_TIMEOUT_MS = 180_000
 const S3_TIMEOUT_MS = 20_000
 const MAX_S3_RESPONSE_BYTES = 20 * 1024 * 1024
 const MAX_OBJECT_BYTES = 10 * 1024 * 1024
 const MAX_SQL_BYTES = 50_000
+const MAX_SQL_OUTPUT_CHARS = 100_000
+const SQL_STATEMENT_TIMEOUT_MS = 30_000
 const MAX_KEY_LENGTH = 1024
+
+interface PostgresTemplate {
+  version: number
+  image: string
+  dataTarget: string
+}
+
+const POSTGRES_TEMPLATES: Record<number, PostgresTemplate> = {
+  16: {
+    version: 16,
+    image: 'postgres:16-alpine',
+    dataTarget: '/var/lib/postgresql/data'
+  },
+  17: {
+    version: 17,
+    image: 'postgres:17-alpine',
+    dataTarget: '/var/lib/postgresql/data'
+  },
+  18: {
+    version: 18,
+    image: 'postgres:18-alpine',
+    // PostgreSQL 18+ official images changed the volume layout; mount the
+    // parent directory so PGDATA (/var/lib/postgresql/<major>/docker) persists.
+    dataTarget: '/var/lib/postgresql'
+  }
+}
 
 interface StoredResource {
   id: string
@@ -71,17 +111,30 @@ interface StoredResource {
   containerName: string
   volumeName: string
   image: string
+  version?: number
+  imageDigest?: string
+  containerId?: string
   cpus?: number
   memoryMb?: number
+  estimatedStorageGb?: number
   networkName?: string
   networkAlias?: string
   hostPort?: number
   consolePort?: number
+  secretDir?: string
+  tunnelEnabled?: boolean
+  tunnelId?: string
+  localPort?: number
   createdAt: string
   updatedAt: string
   lastError?: string
   encryptedCredentials?: string
-  postgres?: { username: string; database: string }
+  postgres?: {
+    username: string
+    database: string
+    appUsername?: string
+    appRoleInitialized?: boolean
+  }
 }
 
 interface ResourceStore {
@@ -91,6 +144,7 @@ interface ResourceStore {
 
 interface ResourceCredentials {
   password?: string
+  appPassword?: string
   accessKey?: string
   secretKey?: string
 }
@@ -252,7 +306,6 @@ function validateCommonRequest(request: {
     }
   }
   const deviceId = typeof request.deviceId === 'string' ? request.deviceId.trim() : ''
-  if (!deviceId) return { error: 'Select a device for the resource.' }
 
   let networkName: string | undefined
   let networkAlias: string | undefined
@@ -298,6 +351,504 @@ function validateCommonRequest(request: {
   }
 
   return { name, deviceId, networkName, networkAlias, cpus, memoryMb }
+}
+
+interface DatabaseOptions {
+  databaseName?: string
+  version?: number
+  estimatedStorageGb?: number
+  adminPassword?: string
+  appPassword?: string
+  error?: string
+}
+
+function validateDatabaseOptions(raw: ResourceCreateDatabaseRequest): DatabaseOptions {
+  let databaseName: string | undefined
+  if (typeof raw.databaseName === 'string' && raw.databaseName.trim()) {
+    databaseName = raw.databaseName.trim()
+    if (!DATABASE_NAME_PATTERN.test(databaseName)) {
+      return {
+        error:
+          'The PostgreSQL database name must start with a lowercase letter or underscore and contain only lowercase letters, digits and underscores (63 characters max).'
+      }
+    }
+  }
+
+  let version = POSTGRES_DEFAULT_VERSION
+  if (raw.version !== undefined) {
+    if (typeof raw.version !== 'number' || !Number.isInteger(raw.version)) {
+      return { error: 'PostgreSQL version must be a whole number.' }
+    }
+    if (!POSTGRES_SUPPORTED_VERSIONS.has(raw.version)) {
+      return {
+        error: `Unsupported PostgreSQL version. Supported versions: ${[
+          ...POSTGRES_SUPPORTED_VERSIONS
+        ].join(', ')}.`
+      }
+    }
+    version = raw.version
+  }
+
+  let estimatedStorageGb = DEFAULT_ESTIMATED_STORAGE_GB
+  if (raw.estimatedStorageGb !== undefined) {
+    if (
+      typeof raw.estimatedStorageGb !== 'number' ||
+      !Number.isFinite(raw.estimatedStorageGb) ||
+      raw.estimatedStorageGb <= 0 ||
+      raw.estimatedStorageGb > 100_000
+    ) {
+      return { error: 'Estimated storage must be a positive number of gigabytes.' }
+    }
+    estimatedStorageGb = raw.estimatedStorageGb
+  }
+
+  let adminPassword: string | undefined
+  if (raw.adminPassword !== undefined && raw.adminPassword !== '') {
+    if (typeof raw.adminPassword !== 'string') {
+      return { error: 'The administrator password is invalid.' }
+    }
+    if (
+      raw.adminPassword.length < 8 ||
+      raw.adminPassword.length > 128 ||
+      /[\u0000\r\n]/.test(raw.adminPassword)
+    ) {
+      return {
+        error: 'The administrator password must be 8–128 characters and cannot contain new lines.'
+      }
+    }
+    adminPassword = raw.adminPassword
+  }
+
+  let appPassword: string | undefined
+  if (raw.appPassword !== undefined && raw.appPassword !== '') {
+    if (typeof raw.appPassword !== 'string') {
+      return { error: 'The application password is invalid.' }
+    }
+    if (
+      raw.appPassword.length < 8 ||
+      raw.appPassword.length > 128 ||
+      /[\u0000\r\n]/.test(raw.appPassword)
+    ) {
+      return {
+        error: 'The application password must be 8–128 characters and cannot contain new lines.'
+      }
+    }
+    appPassword = raw.appPassword
+  }
+
+  return { databaseName, version, estimatedStorageGb, adminPassword, appPassword }
+}
+
+function getPostgresTemplate(resource: StoredResource): PostgresTemplate {
+  if (resource.version !== undefined && POSTGRES_TEMPLATES[resource.version]) {
+    return POSTGRES_TEMPLATES[resource.version]
+  }
+  const match = resource.image.match(/^postgres:(\d+)/)
+  const parsed = match ? Number.parseInt(match[1], 10) : POSTGRES_DEFAULT_VERSION
+  return POSTGRES_TEMPLATES[parsed] ?? POSTGRES_TEMPLATES[POSTGRES_DEFAULT_VERSION]
+}
+
+function escapeSqlLiteral(value: string): string {
+  return value.replace(/'/g, "''")
+}
+
+function escapeSqlIdentifier(value: string): string {
+  return `"${value.replace(/"/g, '""')}"`
+}
+
+function escapePgpass(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/:/g, '\\:')
+}
+
+function postgresAppIdentity(
+  resource: StoredResource,
+  credentials: ResourceCredentials
+): { username?: string; password?: string; legacy: boolean } {
+  if (!resource.postgres) return { legacy: true }
+  if (resource.postgres.appUsername) {
+    return {
+      username: resource.postgres.appUsername,
+      password: credentials.appPassword ?? credentials.password,
+      legacy: false
+    }
+  }
+  return {
+    username: resource.postgres.username,
+    password: credentials.password,
+    legacy: true
+  }
+}
+
+function buildAppRoleSql(resource: StoredResource, credentials: ResourceCredentials): string {
+  const identity = postgresAppIdentity(resource, credentials)
+  if (!identity.username || !identity.password || !resource.postgres) {
+    throw new Error('The application role credentials are unavailable.')
+  }
+  const appRole = escapeSqlIdentifier(identity.username)
+  const database = escapeSqlIdentifier(resource.postgres.database)
+  return `DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${escapeSqlLiteral(
+    identity.username
+  )}') THEN
+    CREATE ROLE ${appRole} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD '${escapeSqlLiteral(
+      identity.password
+    )}';
+  END IF;
+END
+$$;
+GRANT CONNECT ON DATABASE ${database} TO ${appRole};
+GRANT USAGE, CREATE ON SCHEMA public TO ${appRole};
+GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO ${appRole};
+GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO ${appRole};
+`
+}
+
+async function writePostgresSecretFiles(
+  resource: StoredResource,
+  credentials: ResourceCredentials
+): Promise<{ ok: boolean; dir?: string; paths?: Record<string, string>; error?: string }> {
+  if (!resource.postgres || !credentials.password) {
+    return { ok: false, error: 'The PostgreSQL credentials are unavailable.' }
+  }
+  const identity = postgresAppIdentity(resource, credentials)
+  if (!identity.username || !identity.password) {
+    return { ok: false, error: 'The application role credentials are unavailable.' }
+  }
+  const pgpass = `127.0.0.1:5432:${resource.postgres.database}:${identity.username}:${escapePgpass(
+    identity.password
+  )}\n`
+  const result = await writeRemoteSecretFiles(resource.deviceId, resource.id, [
+    { name: 'postgres-password', content: credentials.password },
+    { name: 'app.pgpass', content: pgpass }
+  ])
+  if (!result.ok || !result.dir) {
+    return { ok: false, error: result.error ?? 'Unable to store database credentials on the device.' }
+  }
+  resource.secretDir = result.dir
+  return { ok: true, dir: result.dir, paths: result.paths }
+}
+
+async function hardenPostgresHostAuth(
+  resource: StoredResource
+): Promise<{ ok: boolean; error?: string }> {
+  if (!resource.postgres) return { ok: false, error: 'The PostgreSQL resource metadata is missing.' }
+  // The official image initializes host connections from 127.0.0.1/32 and
+  // ::1/128 as trust. Since Fleet publishes the port on host loopback and
+  // tunnels to it, require password authentication for TCP connections too.
+  const script =
+    'sed -i -E ' +
+    `'s#^(host[[:space:]]+all[[:space:]]+all[[:space:]]+127\\.0\\.0\\.1/32[[:space:]]+)trust#\\1scram-sha-256#; ` +
+    `s#^(host[[:space:]]+all[[:space:]]+all[[:space:]]+::1/128[[:space:]]+)trust#\\1scram-sha-256#' ` +
+    '"$PGDATA/pg_hba.conf"'
+  const patched = await execDocker(
+    resource.deviceId,
+    ['exec', resource.containerName, 'sh', '-c', script],
+    15_000
+  )
+  if (!patched.ok || patched.code !== 0) {
+    const detail = [patched.stderr?.trim(), patched.error?.trim()].filter(Boolean).join('\n')
+    return { ok: false, error: detail || 'Unable to update PostgreSQL host authentication rules.' }
+  }
+  const reloaded = await execDocker(
+    resource.deviceId,
+    [
+      'exec',
+      resource.containerName,
+      'psql',
+      '-U',
+      resource.postgres.username,
+      '-d',
+      resource.postgres.database,
+      '-tAc',
+      'SELECT pg_reload_conf()'
+    ],
+    15_000
+  )
+  if (!reloaded.ok || reloaded.code !== 0) {
+    const detail = [reloaded.stderr?.trim(), reloaded.error?.trim()].filter(Boolean).join('\n')
+    return { ok: false, error: detail || 'Unable to reload PostgreSQL configuration.' }
+  }
+  return { ok: true }
+}
+
+async function initializePostgresAppRole(
+  resource: StoredResource,
+  credentials: ResourceCredentials
+): Promise<{ ok: boolean; error?: string }> {
+  if (!resource.postgres) return { ok: false, error: 'The PostgreSQL resource metadata is missing.' }
+  let sql: string
+  try {
+    sql = buildAppRoleSql(resource, credentials)
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : 'Invalid role SQL.' }
+  }
+  const written = await writeRemoteSecretFiles(resource.deviceId, resource.id, [
+    { name: 'init-app-role.sql', content: sql }
+  ])
+  if (!written.ok || !written.dir || !written.paths?.['init-app-role.sql']) {
+    return { ok: false, error: written.error ?? 'Unable to write the role initialization file.' }
+  }
+  const sqlPath = written.paths['init-app-role.sql']
+  const command =
+    `docker exec -i ${shellQuote(resource.containerName)} psql -U ${shellQuote(
+      resource.postgres.username
+    )} -d ${shellQuote(resource.postgres.database)} -v ON_ERROR_STOP=1 -X -q < ${shellQuote(
+      sqlPath
+    )}`
+  try {
+    const result = await execOnDevice(resource.deviceId, command, { timeoutMs: 30_000 })
+    if (!result.ok || result.code !== 0) {
+      const detail = [result.stderr?.trim(), result.stdout?.trim(), result.error?.trim()]
+        .filter(Boolean)
+        .join('\n')
+      return { ok: false, error: detail || 'Unable to create the application role.' }
+    }
+    return { ok: true }
+  } finally {
+    await execOnDevice(resource.deviceId, `rm -f -- ${shellQuote(sqlPath)}`, {
+      timeoutMs: 10_000
+    }).catch(() => undefined)
+  }
+}
+
+async function verifyPostgresConnection(
+  resource: StoredResource,
+  credentials: ResourceCredentials
+): Promise<{ ok: boolean; error?: string }> {
+  if (!resource.postgres) return { ok: false, error: 'The PostgreSQL resource metadata is missing.' }
+  const identity = postgresAppIdentity(resource, credentials)
+  if (!identity.username) return { ok: false, error: 'The application role is not configured.' }
+  const args = identity.legacy
+    ? [
+        'exec',
+        resource.containerName,
+        'psql',
+        '-U',
+        resource.postgres.username,
+        '-d',
+        resource.postgres.database,
+        '-tAc',
+        'SELECT 1'
+      ]
+    : [
+        'exec',
+        '-e',
+        `PGPASSFILE=${POSTGRES_PGPASS_FILE}`,
+        resource.containerName,
+        'psql',
+        '-h',
+        '127.0.0.1',
+        '-p',
+        '5432',
+        '-U',
+        identity.username,
+        '-d',
+        resource.postgres.database,
+        '-tAc',
+        'SELECT 1'
+      ]
+  const result = await execDocker(resource.deviceId, args, 20_000)
+  if (!result.ok || result.code !== 0) {
+    const detail = [result.stderr?.trim(), result.error?.trim(), result.stdout?.trim()]
+      .filter(Boolean)
+      .join('\n')
+    return { ok: false, error: detail || 'Authenticated connectivity check failed.' }
+  }
+  const output = (result.stdout ?? '').trim()
+  if (!output.split(/\r?\n/).some((line) => line.trim() === '1')) {
+    return { ok: false, error: 'Authenticated connectivity check returned an unexpected result.' }
+  }
+  return { ok: true }
+}
+
+function parsePublishedHostPorts(text: string | undefined): Set<number> {
+  const ports = new Set<number>()
+  const pattern = /:(\d+)->/g
+  let match: RegExpExecArray | null
+  while ((match = pattern.exec(text ?? '')) !== null) {
+    const port = Number.parseInt(match[1], 10)
+    if (Number.isInteger(port)) ports.add(port)
+  }
+  return ports
+}
+
+async function hostListeningPorts(deviceId: string): Promise<Set<number>> {
+  const result = await execOnDevice(deviceId, 'ss -ltnH 2>/dev/null || true', {
+    timeoutMs: 8_000
+  })
+  const ports = new Set<number>()
+  if (!result.ok) return ports
+  for (const line of (result.stdout ?? '').split(/\r?\n/)) {
+    const match = line.match(/:(\d+)\s/)
+    if (match) {
+      const port = Number.parseInt(match[1], 10)
+      if (Number.isInteger(port)) ports.add(port)
+    }
+  }
+  return ports
+}
+
+async function allocateRemotePort(
+  deviceId: string,
+  preferred?: number
+): Promise<{ port?: number; error?: string }> {
+  const used = new Set<number>()
+  const dockerPorts = await execDocker(deviceId, ['ps', '-a', '--format', '{{.Ports}}'], 10_000)
+  if (dockerPorts.ok) {
+    for (const port of parsePublishedHostPorts(dockerPorts.stdout)) used.add(port)
+  }
+  for (const port of await hostListeningPorts(deviceId)) used.add(port)
+  if (
+    typeof preferred === 'number' &&
+    Number.isInteger(preferred) &&
+    preferred >= 1024 &&
+    preferred <= 65535 &&
+    !used.has(preferred)
+  ) {
+    return { port: preferred }
+  }
+  for (let port = MIN_REMOTE_PORT; port <= MAX_REMOTE_PORT; port += 1) {
+    if (!used.has(port)) return { port }
+  }
+  return {
+    error: `No free loopback port is available on the device between ${MIN_REMOTE_PORT} and ${MAX_REMOTE_PORT}.`
+  }
+}
+
+function parseImageInspect(stdout: string | undefined): {
+  imageId?: string
+  digestRef?: string
+} {
+  try {
+    const parsed = JSON.parse(stdout ?? '[]') as unknown
+    if (!Array.isArray(parsed) || parsed.length === 0) return {}
+    const first = parsed[0] as { Id?: string; RepoDigests?: string[] | null }
+    const imageId = typeof first.Id === 'string' ? first.Id : undefined
+    const repoDigests = Array.isArray(first.RepoDigests) ? first.RepoDigests : []
+    const digestRef = repoDigests.find((item) => /^[^@]+@sha256:[0-9a-f]{64}$/i.test(item))
+    return { imageId, digestRef }
+  } catch {
+    return {}
+  }
+}
+
+async function inspectImageOnDevice(
+  deviceId: string,
+  image: string
+): Promise<{ exists: boolean; imageId?: string; digestRef?: string; error?: string }> {
+  const result = await execDocker(deviceId, ['image', 'inspect', image], 15_000)
+  if (!result.ok || result.code !== 0) {
+    const detail = [result.stderr?.trim(), result.error?.trim()].filter(Boolean).join('\n')
+    if (/no such image|no such object|not found/i.test(detail)) return { exists: false }
+    return { exists: false, error: detail || 'Unable to inspect the Docker image.' }
+  }
+  const parsed = parseImageInspect(result.stdout)
+  return { exists: true, imageId: parsed.imageId, digestRef: parsed.digestRef }
+}
+
+async function ensurePostgresImage(
+  deviceId: string,
+  template: PostgresTemplate,
+  storedDigest?: string
+): Promise<{ ok: boolean; imageRef?: string; digestRef?: string; imageId?: string; error?: string }> {
+  if (storedDigest) {
+    const existing = await inspectImageOnDevice(deviceId, storedDigest)
+    if (existing.exists) {
+      return {
+        ok: true,
+        imageRef: storedDigest,
+        digestRef: storedDigest,
+        imageId: existing.imageId
+      }
+    }
+  }
+  const pull = await execDocker(deviceId, ['pull', template.image], IMAGE_PULL_TIMEOUT_MS)
+  if (!pull.ok || pull.code !== 0) {
+    const detail = [pull.stderr?.trim(), pull.stdout?.trim(), pull.error?.trim()]
+      .filter(Boolean)
+      .join('\n')
+    return {
+      ok: false,
+      error: `Unable to pull the PostgreSQL image “${template.image}”: ${
+        detail || 'Docker pull failed.'
+      }`
+    }
+  }
+  const inspected = await inspectImageOnDevice(deviceId, template.image)
+  if (!inspected.exists || inspected.error) {
+    return { ok: false, error: inspected.error ?? `Unable to inspect “${template.image}” after pulling.` }
+  }
+  return {
+    ok: true,
+    imageRef: inspected.digestRef ?? template.image,
+    digestRef: inspected.digestRef ?? inspected.imageId,
+    imageId: inspected.imageId
+  }
+}
+
+async function createPostgresVolume(resource: StoredResource): Promise<{ ok: boolean; error?: string }> {
+  const inspect = await execDocker(resource.deviceId, ['volume', 'inspect', resource.volumeName], 10_000)
+  if (inspect.ok && inspect.code === 0) {
+    return {
+      ok: false,
+      error: `A Docker volume named “${resource.volumeName}” already exists. Remove it or choose another name.`
+    }
+  }
+  if (!inspect.ok) {
+    const detail = [inspect.stderr?.trim(), inspect.error?.trim()].filter(Boolean).join('\n')
+    if (!/no such volume|not found/i.test(detail)) {
+      return { ok: false, error: detail || 'Unable to check for an existing data volume.' }
+    }
+  }
+  const created = await execDocker(
+    resource.deviceId,
+    [
+      'volume',
+      'create',
+      '--label',
+      `fleet.resource.id=${resource.id}`,
+      '--label',
+      'fleet.resource.type=database',
+      resource.volumeName
+    ],
+    20_000
+  )
+  if (!created.ok || created.code !== 0) {
+    const detail = [created.stderr?.trim(), created.error?.trim()].filter(Boolean).join('\n')
+    return { ok: false, error: detail || `Unable to create the data volume “${resource.volumeName}”.` }
+  }
+  return { ok: true }
+}
+
+async function ensurePostgresVolumeExists(
+  resource: StoredResource
+): Promise<{ ok: boolean; error?: string }> {
+  const inspect = await execDocker(resource.deviceId, ['volume', 'inspect', resource.volumeName], 10_000)
+  if (inspect.ok && inspect.code === 0) return { ok: true }
+  const detail = [inspect.stderr?.trim(), inspect.error?.trim()].filter(Boolean).join('\n')
+  if (/no such volume|not found/i.test(detail)) {
+    return {
+      ok: false,
+      error: `The persistent data volume “${resource.volumeName}” is missing, so the database cannot be recreated without losing data.`
+    }
+  }
+  return { ok: false, error: detail || 'Unable to inspect the persistent data volume.' }
+}
+
+async function getPostgresStorageUsageMb(resource: StoredResource): Promise<number | undefined> {
+  const template = getPostgresTemplate(resource)
+  const result = await execDocker(
+    resource.deviceId,
+    ['exec', resource.containerName, 'du', '-sk', template.dataTarget],
+    8_000
+  )
+  if (!result.ok || result.code !== 0) return undefined
+  const match = (result.stdout ?? '').trim().match(/^(\d+)/)
+  if (!match) return undefined
+  const kb = Number.parseInt(match[1], 10)
+  if (!Number.isFinite(kb)) return undefined
+  return Math.max(0, Math.round(kb / 1024))
 }
 
 function validateBucketName(raw: string): { bucket?: string; error?: string } {
@@ -398,6 +949,36 @@ async function waitForResourceHealthy(
   }
 }
 
+async function saveResourceRecord(resource: StoredResource): Promise<void> {
+  resource.updatedAt = nowIso()
+  await withStoreLock(async () => {
+    const latest = await readStore()
+    const index = latest.resources.findIndex((item) => item.id === resource.id)
+    if (index >= 0) {
+      latest.resources[index] = resource
+      await writeStore(latest)
+    }
+  })
+}
+
+async function removeResourceRecord(resourceId: string): Promise<void> {
+  await withStoreLock(async () => {
+    const latest = await readStore()
+    latest.resources = latest.resources.filter((item) => item.id !== resourceId)
+    await writeStore(latest)
+  })
+}
+
+function findResourceTunnel(resource: StoredResource) {
+  if (!resource.hostPort) return undefined
+  return listTunnels().find(
+    (tunnel) =>
+      tunnel.deviceId === resource.deviceId &&
+      tunnel.remotePort === resource.hostPort &&
+      tunnel.remoteHost === '127.0.0.1'
+  )
+}
+
 async function buildResourceView(resource: StoredResource): Promise<ManagedResourceView> {
   const device = await getPairedDeviceById(resource.deviceId)
   const view: ManagedResourceView = {
@@ -418,11 +999,19 @@ async function buildResourceView(resource: StoredResource): Promise<ManagedResou
   if (resource.networkAlias) view.networkAlias = resource.networkAlias
   if (resource.hostPort) view.hostPort = resource.hostPort
   if (resource.lastError) view.lastError = resource.lastError
+  if (resource.containerId) view.containerId = resource.containerId
+  if (resource.imageDigest) view.imageDigest = resource.imageDigest
+  if (resource.estimatedStorageGb !== undefined) {
+    view.estimatedStorageGb = resource.estimatedStorageGb
+  }
+  if (resource.kind === 'postgres') {
+    view.version = getPostgresTemplate(resource).version
+  }
 
   // Inspect current container state/health.
   if (getDeviceStatus(resource.deviceId).state !== 'connected') {
     view.state = 'offline'
-    view.status = 'device offline'
+    view.status = 'unreachable'
   } else {
     let environment = getDockerEnvironment(resource.deviceId)
     if (environment.state === 'unknown') {
@@ -438,7 +1027,7 @@ async function buildResourceView(resource: StoredResource): Promise<ManagedResou
         [
           'inspect',
           '--format',
-          '{{.State.Status}}|{{with index .State "Health"}}{{.Status}}{{end}}',
+          '{{.Id}}|{{.State.Status}}|{{with index .State "Health"}}{{.Status}}{{end}}',
           resource.containerName
         ],
         12_000
@@ -447,8 +1036,10 @@ async function buildResourceView(resource: StoredResource): Promise<ManagedResou
         const detail = [result.stderr?.trim(), result.error?.trim()].filter(Boolean).join('\n')
         if (/no such (object|container)|not found/i.test(detail)) {
           view.state = 'missing'
-          view.status = 'container missing'
-          view.lastError = view.lastError ?? 'The resource container is missing. Use Recreate to restore it.'
+          view.status = 'container removed'
+          view.lastError =
+            view.lastError ??
+            'The database container is not present. Use Recreate to restore it using the existing data volume.'
         } else {
           view.state = 'error'
           view.status = detail || 'inspect failed'
@@ -460,7 +1051,12 @@ async function buildResourceView(resource: StoredResource): Promise<ManagedResou
             .map((item) => item.trim())
             .filter(Boolean)
             .pop() ?? ''
-        const [statusRaw, healthRaw] = line.split('|')
+        const [idRaw, statusRaw, healthRaw] = line.split('|')
+        const containerId = (idRaw ?? '').trim()
+        if (containerId && containerId !== resource.containerId) {
+          resource.containerId = containerId
+          view.containerId = containerId
+        }
         const status = (statusRaw ?? '').trim().toLowerCase() || 'unknown'
         const health = (healthRaw ?? '').trim().toLowerCase() || undefined
         view.state = status
@@ -499,18 +1095,7 @@ async function buildResourceView(resource: StoredResource): Promise<ManagedResou
     if (portsChanged) {
       resource.updatedAt = nowIso()
       view.hostPort = resource.hostPort
-      await withStoreLock(async () => {
-        const latest = await readStore()
-        const index = latest.resources.findIndex((item) => item.id === resource.id)
-        if (index >= 0) {
-          latest.resources[index].hostPort = resource.hostPort
-          if (resource.consolePort !== undefined) {
-            latest.resources[index].consolePort = resource.consolePort
-          }
-          latest.resources[index].updatedAt = resource.updatedAt
-          await writeStore(latest)
-        }
-      })
+      await saveResourceRecord(resource)
     }
   }
 
@@ -518,9 +1103,18 @@ async function buildResourceView(resource: StoredResource): Promise<ManagedResou
   const connected = getDeviceStatus(resource.deviceId).state === 'connected'
 
   if (resource.kind === 'postgres' && resource.postgres && credentials?.password) {
-    const password = credentials.password
-    const { username, database } = resource.postgres
-    view.postgres = { username, database, password }
+    const identity = postgresAppIdentity(resource, credentials)
+    const username = identity.username ?? resource.postgres.username
+    const password = identity.password ?? credentials.password
+    const database = resource.postgres.database
+    const ready = view.state === 'running' && (!view.health || view.health === 'healthy')
+    view.postgres = {
+      username,
+      database,
+      password,
+      ready,
+      tunnelOpen: false
+    }
     if (resource.networkAlias) {
       view.postgres.aliasConnectionString = `postgresql://${encodeURIComponent(
         username
@@ -528,17 +1122,61 @@ async function buildResourceView(resource: StoredResource): Promise<ManagedResou
         database
       )}?sslmode=disable`
     }
-    if (connected && resource.hostPort) {
-      const tunnel = await openTunnel(resource.deviceId, resource.hostPort, '127.0.0.1').catch(
-        () => ({ ok: false as const })
-      )
-      if (tunnel.ok && tunnel.tunnel) {
-        view.postgres.localPort = tunnel.tunnel.localPort
-        view.postgres.connectionString = `postgresql://${encodeURIComponent(
-          username
-        )}:${encodeURIComponent(password)}@127.0.0.1:${tunnel.tunnel.localPort}/${encodeURIComponent(
-          database
-        )}?sslmode=disable`
+
+    // Local access is explicit: a tunnel stays open only when requested and is
+    // recreated automatically after the device reconnects.
+    let tunnel = findResourceTunnel(resource)
+    if (
+      !tunnel &&
+      resource.tunnelEnabled &&
+      connected &&
+      view.state === 'running' &&
+      resource.hostPort
+    ) {
+      const reopened = await openTunnel(
+        resource.deviceId,
+        resource.hostPort,
+        '127.0.0.1',
+        resource.localPort ?? 0
+      ).catch(() => ({ ok: false as const }))
+      if (reopened.ok && reopened.tunnel) {
+        tunnel = reopened.tunnel
+        resource.tunnelId = reopened.tunnel.id
+        resource.localPort = reopened.tunnel.localPort
+        await saveResourceRecord(resource)
+      }
+    }
+    if (tunnel) {
+      if (resource.tunnelId !== tunnel.id || resource.localPort !== tunnel.localPort) {
+        resource.tunnelId = tunnel.id
+        resource.localPort = tunnel.localPort
+        await saveResourceRecord(resource)
+      }
+      view.tunnelOpen = true
+      view.postgres.tunnelOpen = true
+      view.postgres.localPort = tunnel.localPort
+      view.postgres.connectionString = `postgresql://${encodeURIComponent(
+        username
+      )}:${encodeURIComponent(password)}@127.0.0.1:${tunnel.localPort}/${encodeURIComponent(
+        database
+      )}?sslmode=disable`
+    }
+
+    if (view.state === 'running') {
+      const usage = await getPostgresStorageUsageMb(resource)
+      if (usage !== undefined) view.storageUsageMb = usage
+      const estimated = resource.estimatedStorageGb
+      if (estimated !== undefined && usage !== undefined) {
+        const estimatedMb = estimated * 1024
+        if (usage >= estimatedMb * 0.9) {
+          view.storageWarning = `Database storage usage (${usage} MB) is close to the estimated ${estimated} GB allocation.`
+        }
+      }
+      if (
+        typeof device?.freeDiskGb === 'number' &&
+        device.freeDiskGb < Math.max(1, (estimated ?? 0) * 0.1)
+      ) {
+        view.storageWarning = `Host disk space is low: ${device.freeDiskGb} GB free on ${view.deviceName}.`
       }
     }
   }
@@ -609,8 +1247,27 @@ async function createResourceContainer(
   resource: StoredResource,
   credentials: ResourceCredentials
 ): Promise<{ ok: boolean; error?: string }> {
+  let postgresSecrets: { dir?: string } | undefined
+  let imageRef = resource.image
+
+  if (resource.kind === 'postgres') {
+    const template = getPostgresTemplate(resource)
+    const image = await ensurePostgresImage(resource.deviceId, template, resource.imageDigest)
+    if (!image.ok || !image.imageRef) {
+      return { ok: false, error: image.error ?? 'Unable to prepare the PostgreSQL image.' }
+    }
+    imageRef = image.imageRef
+    resource.image = template.image
+    resource.imageDigest = image.digestRef ?? image.imageRef
+    const secrets = await writePostgresSecretFiles(resource, credentials)
+    if (!secrets.ok) {
+      return { ok: false, error: secrets.error ?? 'Unable to store database credentials.' }
+    }
+    postgresSecrets = secrets
+  }
+
   const config: ContainerConfig = {
-    image: resource.image,
+    image: imageRef,
     name: resource.containerName,
     restartPolicy: 'unless-stopped',
     publishExposedPort: false,
@@ -619,6 +1276,9 @@ async function createResourceContainer(
       'fleet.resource.id': resource.id,
       'fleet.resource.name': resource.slug
     }
+  }
+  if (resource.kind === 'postgres') {
+    config.labels = { ...config.labels, 'fleet.resource.type': 'database' }
   }
   if (resource.cpus !== undefined) config.cpus = resource.cpus
   if (resource.memoryMb !== undefined) config.memoryMb = resource.memoryMb
@@ -629,25 +1289,31 @@ async function createResourceContainer(
     }
   }
 
-  const volumes: ContainerVolume[] = [
-    {
-      source: resource.volumeName,
-      target: resource.kind === 'postgres' ? POSTGRES_DATA_PATH : MINIO_DATA_PATH
-    }
-  ]
-  config.volumes = volumes
-
   if (resource.kind === 'postgres') {
-    if (!resource.postgres || !credentials.password) {
+    if (!resource.postgres || !credentials.password || !postgresSecrets?.dir) {
       return { ok: false, error: 'The database credentials are unavailable; recreate the resource.' }
     }
-    const env: ContainerEnvVar[] = [
-      { key: 'POSTGRES_USER', value: resource.postgres.username },
-      { key: 'POSTGRES_PASSWORD', value: credentials.password },
-      { key: 'POSTGRES_DB', value: resource.postgres.database }
+    const template = getPostgresTemplate(resource)
+    const portResult = await allocateRemotePort(resource.deviceId, resource.hostPort)
+    if (!portResult.port) {
+      return { ok: false, error: portResult.error ?? 'Unable to allocate a loopback port.' }
+    }
+    resource.hostPort = portResult.port
+    const passwordPath = posix.join(postgresSecrets.dir, 'postgres-password')
+    const pgpassPath = posix.join(postgresSecrets.dir, 'app.pgpass')
+    config.volumes = [
+      { source: resource.volumeName, target: template.dataTarget },
+      { source: passwordPath, target: POSTGRES_PASSWORD_FILE, readOnly: true },
+      { source: pgpassPath, target: POSTGRES_PGPASS_FILE, readOnly: true }
     ]
-    config.env = env
-    config.ports = [{ hostIp: '127.0.0.1', hostPort: 0, containerPort: 5432, protocol: 'tcp' }]
+    config.env = [
+      { key: 'POSTGRES_USER', value: resource.postgres.username },
+      { key: 'POSTGRES_DB', value: resource.postgres.database },
+      { key: 'POSTGRES_PASSWORD_FILE', value: POSTGRES_PASSWORD_FILE }
+    ]
+    config.ports = [
+      { hostIp: '127.0.0.1', hostPort: resource.hostPort, containerPort: 5432, protocol: 'tcp' }
+    ]
     config.healthcheck = {
       command: `pg_isready -h 127.0.0.1 -p 5432 -U ${resource.postgres.username} -d ${resource.postgres.database}`,
       intervalSeconds: 5,
@@ -659,11 +1325,11 @@ async function createResourceContainer(
     if (!credentials.accessKey || !credentials.secretKey) {
       return { ok: false, error: 'The storage credentials are unavailable; recreate the resource.' }
     }
-    const env: ContainerEnvVar[] = [
+    config.volumes = [{ source: resource.volumeName, target: MINIO_DATA_PATH }]
+    config.env = [
       { key: 'MINIO_ROOT_USER', value: credentials.accessKey },
       { key: 'MINIO_ROOT_PASSWORD', value: credentials.secretKey }
     ]
-    config.env = env
     config.ports = [
       { hostIp: '127.0.0.1', hostPort: 0, containerPort: 9000, protocol: 'tcp' },
       { hostIp: '127.0.0.1', hostPort: 0, containerPort: 9001, protocol: 'tcp' }
@@ -681,6 +1347,7 @@ async function createResourceContainer(
   if (!created.ok) {
     return { ok: false, error: created.error ?? 'Docker could not create the resource container.' }
   }
+  if (created.containerId) resource.containerId = created.containerId
 
   if (resource.kind === 'postgres') {
     const port =
@@ -703,6 +1370,34 @@ async function createResourceContainer(
   const ready = await waitForResourceHealthy(resource.deviceId, resource.containerName)
   if (!ready.ok) {
     return { ok: false, error: ready.error ?? 'The resource did not become healthy.' }
+  }
+  if (resource.kind === 'postgres' && resource.postgres) {
+    const hardened = await hardenPostgresHostAuth(resource)
+    if (!hardened.ok) {
+      return {
+        ok: false,
+        error: hardened.error ?? 'Unable to secure PostgreSQL host authentication.'
+      }
+    }
+    if (!resource.postgres.appRoleInitialized) {
+      const initialized = await initializePostgresAppRole(resource, credentials)
+      if (!initialized.ok) {
+        return {
+          ok: false,
+          error: initialized.error ?? 'Unable to create the application database role.'
+        }
+      }
+      const verified = await verifyPostgresConnection(resource, credentials)
+      if (!verified.ok) {
+        return {
+          ok: false,
+          error: `The database started, but authenticated application connectivity failed: ${
+            verified.error ?? 'unknown error'
+          }`
+        }
+      }
+      resource.postgres.appRoleInitialized = true
+    }
   }
   if (resource.kind === 's3') {
     // The Bitnami MinIO entrypoint briefly starts MinIO in the background,
@@ -737,6 +1432,7 @@ async function cleanupFailedProvision(resource: StoredResource): Promise<void> {
   await execDocker(resource.deviceId, ['volume', 'rm', resource.volumeName], 20_000).catch(
     () => undefined
   )
+  await removeRemoteSecretDir(resource.deviceId, resource.secretDir)
 }
 
 async function createResource(
@@ -745,44 +1441,87 @@ async function createResource(
 ): Promise<ResourceCreateResult> {
   return withResourceLock(async () => {
     const validation = validateCommonRequest(request)
-    if (validation.error || !validation.name || !validation.deviceId) {
+    if (validation.error || !validation.name) {
       return { ok: false, error: validation.error ?? 'Invalid resource request.' }
     }
-    const { name, deviceId, networkName, networkAlias, cpus, memoryMb } = validation
+    const { name, networkName, networkAlias, cpus, memoryMb } = validation
+    const isPostgres = kind === 'postgres'
+    const databaseOptions = isPostgres
+      ? validateDatabaseOptions(request as ResourceCreateDatabaseRequest)
+      : {}
+    if (databaseOptions.error) return { ok: false, error: databaseOptions.error }
+
+    const store = await readStore()
+    if (store.resources.some((item) => item.name.toLowerCase() === name.toLowerCase())) {
+      return { ok: false, error: `A managed resource named “${name}” already exists.` }
+    }
+
+    let deviceId = validation.deviceId
+    if (isPostgres) {
+      const requestedDevice =
+        deviceId && deviceId.toLowerCase() !== 'auto' ? deviceId : undefined
+      const estimatedStorageGb =
+        databaseOptions.estimatedStorageGb ?? DEFAULT_ESTIMATED_STORAGE_GB
+      const placement = await selectResourcePlacement({
+        appliesTo: 'databases',
+        deviceId: requestedDevice,
+        cpus,
+        memoryMb,
+        estimatedStorageGb: estimatedStorageGb + STORAGE_HEADROOM_GB,
+        supportedArches: POSTGRES_SUPPORTED_ARCHES
+      })
+      if (!placement.ok || !placement.deviceId) {
+        const message = placement.error ?? 'No eligible device can host the database.'
+        if (/policy/i.test(message)) {
+          await logActivity({
+            category: 'policy',
+            level: 'warning',
+            title: 'Database provisioning blocked by policy',
+            detail: message,
+            related: {
+              ...(deviceId && deviceId !== 'auto' ? { deviceId } : {}),
+              resourceName: name
+            }
+          })
+        }
+        return { ok: false, error: message }
+      }
+      deviceId = placement.deviceId
+    } else if (!deviceId) {
+      return { ok: false, error: 'Select a device for the resource.' }
+    }
 
     const device = await getPairedDeviceById(deviceId)
     if (!device) return { ok: false, error: 'The selected device is no longer paired.' }
     const dockerError = await ensureDeviceDocker(deviceId)
     if (dockerError) return { ok: false, error: dockerError }
 
-    const totalMemoryMb =
-      typeof device.totalMemGb === 'number' && device.totalMemGb > 0
-        ? Math.round(device.totalMemGb * 1024)
-        : undefined
-    const policyCheck = await checkResourcePolicies({
-      deviceId,
-      appliesTo: kind === 'postgres' ? 'databases' : 'storage',
-      cpus,
-      memoryMb,
-      cores: typeof device.cores === 'number' ? device.cores : undefined,
-      totalMemoryMb
-    })
-    if (!policyCheck.ok) {
-      const message = policyCheck.error ?? 'Policies do not allow this resource on the selected device.'
-      await logActivity({
-        category: 'policy',
-        level: 'warning',
-        title: 'Resource provisioning blocked by policy',
-        detail: message,
-        related: { deviceId, resourceName: name }
+    if (!isPostgres) {
+      const totalMemoryMb =
+        typeof device.totalMemGb === 'number' && device.totalMemGb > 0
+          ? Math.round(device.totalMemGb * 1024)
+          : undefined
+      const policyCheck = await checkResourcePolicies({
+        deviceId,
+        appliesTo: 'storage',
+        cpus,
+        memoryMb,
+        cores: typeof device.cores === 'number' ? device.cores : undefined,
+        totalMemoryMb
       })
-      return { ok: false, error: message }
+      if (!policyCheck.ok) {
+        const message = policyCheck.error ?? 'Policies do not allow this resource on the selected device.'
+        await logActivity({
+          category: 'policy',
+          level: 'warning',
+          title: 'Resource provisioning blocked by policy',
+          detail: message,
+          related: { deviceId, resourceName: name }
+        })
+        return { ok: false, error: message }
+      }
     }
 
-    const store = await readStore()
-    if (store.resources.some((item) => item.name.toLowerCase() === name.toLowerCase())) {
-      return { ok: false, error: `A managed resource named “${name}” already exists.` }
-    }
     const slug = uniqueSlug(name, store.resources)
     const containerName = containerNameFor(kind, slug)
     const volumeName = volumeNameFor(kind, slug)
@@ -798,10 +1537,21 @@ async function createResource(
 
     let credentials: ResourceCredentials
     let postgres: StoredResource['postgres']
-    if (kind === 'postgres') {
-      const database = `app_${slug.replace(/-/g, '_')}`.slice(0, 60)
-      credentials = { password: randomBytes(18).toString('hex') }
-      postgres = { username: POSTGRES_USERNAME, database }
+    let template: PostgresTemplate | undefined
+    if (isPostgres) {
+      template = POSTGRES_TEMPLATES[databaseOptions.version ?? POSTGRES_DEFAULT_VERSION]
+      const database =
+        databaseOptions.databaseName ?? `app_${slug.replace(/-/g, '_')}`.slice(0, 63)
+      const adminPassword =
+        databaseOptions.adminPassword ?? randomBytes(24).toString('hex')
+      const appPassword = databaseOptions.appPassword ?? randomBytes(24).toString('hex')
+      credentials = { password: adminPassword, appPassword }
+      postgres = {
+        username: POSTGRES_ADMIN_USERNAME,
+        database,
+        appUsername: POSTGRES_APP_USERNAME,
+        appRoleInitialized: false
+      }
     } else {
       credentials = {
         accessKey: `fleet${randomBytes(4).toString('hex')}`,
@@ -827,7 +1577,7 @@ async function createResource(
       deviceName: device.name,
       containerName,
       volumeName,
-      image: kind === 'postgres' ? POSTGRES_IMAGE : MINIO_IMAGE,
+      image: template ? template.image : MINIO_IMAGE,
       createdAt: now,
       updatedAt: now,
       encryptedCredentials
@@ -837,6 +1587,20 @@ async function createResource(
     if (networkName) resource.networkName = networkName
     if (networkAlias) resource.networkAlias = networkAlias
     if (postgres) resource.postgres = postgres
+    if (template) {
+      resource.version = template.version
+      resource.estimatedStorageGb =
+        databaseOptions.estimatedStorageGb ?? DEFAULT_ESTIMATED_STORAGE_GB
+      const image = await ensurePostgresImage(deviceId, template)
+      if (!image.ok || !image.imageRef) {
+        return { ok: false, error: image.error ?? 'Unable to pull the PostgreSQL image.' }
+      }
+      resource.imageDigest = image.digestRef ?? image.imageRef
+      const volumeCreated = await createPostgresVolume(resource)
+      if (!volumeCreated.ok) {
+        return { ok: false, error: volumeCreated.error ?? 'Unable to create the data volume.' }
+      }
+    }
 
     const created = await createResourceContainer(resource, credentials)
     if (!created.ok) {
@@ -856,7 +1620,7 @@ async function createResource(
       resource: await buildResourceView(resource),
       output:
         kind === 'postgres'
-          ? `PostgreSQL database “${name}” is running on ${device.name}.`
+          ? `PostgreSQL ${template?.version ?? POSTGRES_DEFAULT_VERSION} database “${name}” is ready on ${device.name}.`
           : `S3-compatible object storage “${name}” is running on ${device.name}.`
     }
   })
@@ -919,7 +1683,20 @@ export function performResourceAction(
     const resourceId = request?.resourceId?.trim() ?? ''
     if (!resourceId) return { ok: false, error: 'Select a resource.' }
     const action = request.action
-    if (!['start', 'stop', 'restart', 'recreate', 'remove'].includes(action)) {
+    if (
+      ![
+        'start',
+        'stop',
+        'restart',
+        'recreate',
+        'remove',
+        'remove-instance',
+        'delete-data',
+        'open-tunnel',
+        'close-tunnel',
+        'test-connection'
+      ].includes(action)
+    ) {
       return { ok: false, error: 'Unsupported resource action.' }
     }
 
@@ -927,7 +1704,115 @@ export function performResourceAction(
     const resource = store.resources.find((item) => item.id === resourceId)
     if (!resource) return { ok: false, error: 'The managed resource was not found.' }
 
-    if (action === 'remove') {
+    if (action === 'open-tunnel') {
+      if (!resource.hostPort) {
+        return { ok: false, error: 'The resource has no loopback port to tunnel to.' }
+      }
+      if (getDeviceStatus(resource.deviceId).state !== 'connected') {
+        return { ok: false, error: offlineMessage(resource.deviceId) }
+      }
+      const existing = findResourceTunnel(resource)
+      if (existing) {
+        resource.tunnelEnabled = true
+        resource.tunnelId = existing.id
+        resource.localPort = existing.localPort
+        await saveResourceRecord(resource)
+        return { ok: true, resource: await buildResourceView(resource) }
+      }
+      let opened = await openTunnel(
+        resource.deviceId,
+        resource.hostPort,
+        '127.0.0.1',
+        resource.localPort ?? 0
+      )
+      if (!opened.ok && resource.localPort) {
+        opened = await openTunnel(resource.deviceId, resource.hostPort, '127.0.0.1', 0)
+      }
+      if (!opened.ok || !opened.tunnel) {
+        return { ok: false, error: opened.error ?? 'Unable to open the local SSH tunnel.' }
+      }
+      resource.tunnelEnabled = true
+      resource.tunnelId = opened.tunnel.id
+      resource.localPort = opened.tunnel.localPort
+      await saveResourceRecord(resource)
+      return { ok: true, resource: await buildResourceView(resource) }
+    }
+
+    if (action === 'close-tunnel') {
+      const tunnel = resource.tunnelId
+        ? listTunnels().find((item) => item.id === resource.tunnelId)
+        : findResourceTunnel(resource)
+      if (tunnel) closeTunnel(tunnel.id)
+      resource.tunnelEnabled = false
+      resource.tunnelId = undefined
+      await saveResourceRecord(resource)
+      return { ok: true, resource: await buildResourceView(resource) }
+    }
+
+    if (action === 'test-connection') {
+      if (resource.kind !== 'postgres') {
+        return { ok: false, error: 'Connection testing is only available for PostgreSQL databases.' }
+      }
+      const dockerError = await ensureDeviceDocker(resource.deviceId)
+      if (dockerError) return { ok: false, error: dockerError }
+      const credentials = decryptCredentials(resource)
+      if (!credentials) {
+        return { ok: false, error: 'The database credentials could not be decrypted.' }
+      }
+      const verified = await verifyPostgresConnection(resource, credentials)
+      if (!verified.ok) {
+        return {
+          ok: false,
+          resource: await buildResourceView(resource),
+          error: verified.error ?? 'The connection test failed.'
+        }
+      }
+      return {
+        ok: true,
+        resource: await buildResourceView(resource),
+        output: 'Authenticated connection test succeeded.'
+      }
+    }
+
+    if (action === 'remove-instance') {
+      const dockerError = await ensureDeviceDocker(resource.deviceId)
+      if (dockerError) return { ok: false, error: dockerError }
+      const existing = await containerExists(resource.deviceId, resource.containerName)
+      if (existing.error) return { ok: false, error: existing.error }
+      if (existing.exists && existing.resourceId !== resource.id) {
+        return {
+          ok: false,
+          error: `Container “${resource.containerName}” is not managed by this resource.`
+        }
+      }
+      if (existing.exists) {
+        const removeResult = await execDocker(
+          resource.deviceId,
+          ['rm', '-f', resource.containerName],
+          30_000
+        )
+        if (!removeResult.ok) {
+          const detail = [removeResult.stderr?.trim(), removeResult.error?.trim()]
+            .filter(Boolean)
+            .join('\n')
+          return { ok: false, error: detail || 'Docker could not remove the resource container.' }
+        }
+      }
+      const tunnel = findResourceTunnel(resource)
+      if (tunnel) closeTunnel(tunnel.id)
+      resource.containerId = undefined
+      resource.tunnelEnabled = false
+      resource.tunnelId = undefined
+      resource.lastError = undefined
+      await saveResourceRecord(resource)
+      return {
+        ok: true,
+        resource: await buildResourceView(resource),
+        output: `Container for “${resource.name}” removed. Volume “${resource.volumeName}” and its data were kept.`
+      }
+    }
+
+    if (action === 'remove' || action === 'delete-data') {
       if (
         request.confirmed !== true ||
         typeof request.confirmName !== 'string' ||
@@ -935,7 +1820,7 @@ export function performResourceAction(
       ) {
         return {
           ok: false,
-          error: `Deleting this resource deletes persistent data. Type the exact resource name “${resource.name}” to confirm.`
+          error: `Deleting the database permanently removes persistent data. Type the exact resource name “${resource.name}” to confirm.`
         }
       }
       const dockerError = await ensureDeviceDocker(resource.deviceId)
@@ -949,6 +1834,8 @@ export function performResourceAction(
           error: `Container “${resource.containerName}” is not managed by this resource.`
         }
       }
+      const tunnel = findResourceTunnel(resource)
+      if (tunnel) closeTunnel(tunnel.id)
       if (existing.exists) {
         const removeResult = await execDocker(
           resource.deviceId,
@@ -979,15 +1866,7 @@ export function performResourceAction(
             resource.volumeName
           }” could not be deleted: ${detail || 'Docker error'}.`
           resource.lastError = message
-          resource.updatedAt = nowIso()
-          await withStoreLock(async () => {
-            const latest = await readStore()
-            const index = latest.resources.findIndex((item) => item.id === resource.id)
-            if (index >= 0) {
-              latest.resources[index] = resource
-              await writeStore(latest)
-            }
-          })
+          await saveResourceRecord(resource)
           return {
             ok: false,
             resource: await buildResourceView(resource),
@@ -996,11 +1875,8 @@ export function performResourceAction(
         }
       }
 
-      await withStoreLock(async () => {
-        const latest = await readStore()
-        latest.resources = latest.resources.filter((item) => item.id !== resource.id)
-        await writeStore(latest)
-      })
+      await removeRemoteSecretDir(resource.deviceId, resource.secretDir)
+      await removeResourceRecord(resource.id)
       return { ok: true, removedId: resource.id }
     }
 
@@ -1032,6 +1908,7 @@ export function performResourceAction(
       if (!result.ok || result.code !== 0) {
         const detail = [result.stderr?.trim(), result.error?.trim()].filter(Boolean).join('\n')
         resource.lastError = detail || `Docker could not ${action} the resource container.`
+        await saveResourceRecord(resource)
         return {
           ok: false,
           resource: await buildResourceView(resource),
@@ -1042,6 +1919,7 @@ export function performResourceAction(
         const ready = await waitForResourceHealthy(resource.deviceId, resource.containerName, 60_000)
         if (!ready.ok) {
           resource.lastError = ready.error
+          await saveResourceRecord(resource)
           return {
             ok: false,
             resource: await buildResourceView(resource),
@@ -1050,15 +1928,7 @@ export function performResourceAction(
         }
       }
       resource.lastError = undefined
-      resource.updatedAt = nowIso()
-      await withStoreLock(async () => {
-        const latest = await readStore()
-        const index = latest.resources.findIndex((item) => item.id === resource.id)
-        if (index >= 0) {
-          latest.resources[index] = resource
-          await writeStore(latest)
-        }
-      })
+      await saveResourceRecord(resource)
       return { ok: true, resource: await buildResourceView(resource) }
     }
 
@@ -1068,6 +1938,12 @@ export function performResourceAction(
       return {
         ok: false,
         error: 'Resource credentials could not be decrypted, so the container cannot be recreated.'
+      }
+    }
+    if (resource.kind === 'postgres') {
+      const volumeCheck = await ensurePostgresVolumeExists(resource)
+      if (!volumeCheck.ok) {
+        return { ok: false, error: volumeCheck.error ?? 'The data volume is missing.' }
       }
     }
     const existing = await containerExists(resource.deviceId, resource.containerName)
@@ -1093,17 +1969,9 @@ export function performResourceAction(
     }
 
     const recreated = await createResourceContainer(resource, credentials)
-    resource.updatedAt = nowIso()
     if (!recreated.ok) {
       resource.lastError = recreated.error
-      await withStoreLock(async () => {
-        const latest = await readStore()
-        const index = latest.resources.findIndex((item) => item.id === resource.id)
-        if (index >= 0) {
-          latest.resources[index] = resource
-          await writeStore(latest)
-        }
-      })
+      await saveResourceRecord(resource)
       return {
         ok: false,
         resource: await buildResourceView(resource),
@@ -1111,14 +1979,7 @@ export function performResourceAction(
       }
     }
     resource.lastError = undefined
-    await withStoreLock(async () => {
-      const latest = await readStore()
-      const index = latest.resources.findIndex((item) => item.id === resource.id)
-      if (index >= 0) {
-        latest.resources[index] = resource
-        await writeStore(latest)
-      }
-    })
+    await saveResourceRecord(resource)
     return { ok: true, resource: await buildResourceView(resource) }
   })
 }
@@ -1142,28 +2003,45 @@ export async function runPostgresSql(request: PostgresSqlRequest): Promise<Postg
   }
   const dockerError = await ensureDeviceDocker(resource.deviceId)
   if (dockerError) return { ok: false, error: dockerError }
-
+  const credentials = decryptCredentials(resource)
+  if (!credentials) {
+    return { ok: false, error: 'The database credentials could not be decrypted.' }
+  }
+  const identity = postgresAppIdentity(resource, credentials)
+  if (!identity.username) {
+    return { ok: false, error: 'The database application role is not configured.' }
+  }
+  const psqlArgs = [
+    'psql',
+    ...(identity.legacy ? [] : ['-h', '127.0.0.1', '-p', '5432']),
+    '-U',
+    identity.username,
+    '-d',
+    resource.postgres.database,
+    '-v',
+    'ON_ERROR_STOP=1',
+    '-X',
+    '-P',
+    'pager=off',
+    '-c',
+    sql
+  ]
+  const execPrefix = [
+    'exec',
+    '-e',
+    `PGOPTIONS=-c statement_timeout=${SQL_STATEMENT_TIMEOUT_MS}`,
+    ...(identity.legacy ? [] : ['-e', `PGPASSFILE=${POSTGRES_PGPASS_FILE}`]),
+    resource.containerName
+  ]
   const result = await execDocker(
     resource.deviceId,
-    [
-      'exec',
-      resource.containerName,
-      'psql',
-      '-U',
-      resource.postgres.username,
-      '-d',
-      resource.postgres.database,
-      '-v',
-      'ON_ERROR_STOP=1',
-      '-X',
-      '-P',
-      'pager=off',
-      '-c',
-      sql
-    ],
-    30_000
+    [...execPrefix, ...psqlArgs],
+    SQL_STATEMENT_TIMEOUT_MS + 15_000
   )
-  const output = [result.stdout?.trim(), result.stderr?.trim()].filter(Boolean).join('\n')
+  let output = [result.stdout?.trim(), result.stderr?.trim()].filter(Boolean).join('\n')
+  if (output.length > MAX_SQL_OUTPUT_CHARS) {
+    output = `${output.slice(0, MAX_SQL_OUTPUT_CHARS)}\n… output truncated at ${MAX_SQL_OUTPUT_CHARS} characters.`
+  }
   if (!result.ok || result.code !== 0) {
     return {
       ok: false,

@@ -251,38 +251,102 @@ mssh 192.168.252.3 'docker ps -a --format "{{.Names}} {{.Status}}"; docker logs 
 
 Prerequisites: both VMs are paired/connected; the Swarm cluster is active; an
 encrypted overlay network such as `fleet-res-net` exists (create it in
-**Networks**). Pull or allow Docker to pull `postgres:16-alpine` and
-`bitnamilegacy/minio:latest` on the target device. On these VMs the images can
-be pre-pulled with:
+**Networks**). Fleet pulls `postgres:17-alpine` automatically when provisioning a
+database. MinIO uses `bitnamilegacy/minio:latest`; pre-pull the images if
+desired:
 
 ```bash
 ssh -i ~/.ssh/fleet_multipass_ed25519 fleet@192.168.252.2 \
-  'docker pull postgres:16-alpine; docker pull bitnamilegacy/minio:latest'
+  'docker pull postgres:17-alpine; docker pull bitnamilegacy/minio:latest'
 ```
 
-(The official `minio/minio` Docker Hub image is no longer available, so Fleet
-uses the Bitnami legacy MinIO image.)
+### Database allocation and PostgreSQL provisioning
 
-Steps in Fleet:
-
-1. Open **Databases**:
-   - Enter a name such as `app-db`, select `fleet-ubuntu`, choose
-     `fleet-res-net` with alias `db`, optionally set CPU/memory limits, and
-     click **Create PostgreSQL database**.
-   - Wait for the card to show `running (healthy)`. Confirm it displays the
-     generated username (`fleet`), database name, password, a local connection
-     string (`postgresql://…@127.0.0.1:<tunnel>/…`) and an overlay connection
-     string (`…@db:5432/…`).
-   - Click **SQL console**, run `SELECT 1;`, then create a table and insert a
-     row:
-     ```sql
-     CREATE TABLE items (id serial primary key, name text);
-     INSERT INTO items (name) VALUES ('alpha');
+1. Open **Databases**. Verify the form includes resource name, PostgreSQL
+   database name, PostgreSQL version (`17`), estimated storage (default 2 GB),
+   target device with **Auto (best eligible device)**, CPU/memory limits, overlay
+   network/alias, and optional custom administrator/application passwords.
+2. Create a resource on a manually selected VM, for example `app-db` on
+   `fleet-ubuntu`, with overlay network `fleet-res-net` and alias `db`.
+   - Fleet verifies Docker access, architecture, free disk and policies; pulls
+     `postgres:17-alpine`, records and pins the deployed image digest, creates
+     the named volume `fleet-db-app-db-data`, stores `postgres-password` and
+     `app.pgpass` as mode-0600 files under `~/.fleet/secrets/<resource-id>/`
+     (directory mode 0700), and starts the container with
+     `POSTGRES_PASSWORD_FILE` (no password in container environment).
+   - The card shows `running (healthy)`, `PostgreSQL 17`, storage usage,
+     connection state (`local tunnel closed`), the restricted application role
+     `fleet_app`, the database, a hidden password with **Reveal**/**Copy**, and
+     the overlay connection string.
+3. Create a second resource with target **Auto** and confirm it is placed on the
+   host with the most unreserved capacity (and is rejected when the estimated
+   storage exceeds free disk).
+4. Local tunnel and authentication:
+   - Click **Connect tunnel**; the card shows the tunnel endpoint and local
+     connection string (`postgresql://fleet_app:…@127.0.0.1:<port>/…`).
+   - Click **Test connection** → `Authenticated connection test succeeded.`
+   - Confirm wrong credentials fail and the database is not publicly exposed:
+     ```bash
+     # wrong application password must fail
+     ssh -i ~/.ssh/fleet_multipass_ed25519 fleet@192.168.252.2 \
+       'docker run --rm --network host -e PGPASSWORD=wrongpass postgres:17-alpine psql -h 127.0.0.1 -p 15432 -U fleet_app -d <database> -tAc "SELECT 1"'
+     # loopback-only publication
+     ssh -i ~/.ssh/fleet_multipass_ed25519 fleet@192.168.252.2 \
+       'ss -ltn | grep 15432'
      ```
-   - Test **Stop**/**Start**, then click **Recreate** and confirm the dialog.
-     After it is healthy again, `SELECT name FROM items;` must still return
-     `alpha`.
-2. Open **Storage**:
+     The first command must report `password authentication failed`; the second
+     must show only `127.0.0.1:15432`.
+   - On the VM, confirm the container environment has no plaintext password and
+     the secret files are mode 0600:
+     ```bash
+     ssh -i ~/.ssh/fleet_multipass_ed25519 fleet@192.168.252.2 \
+       'docker inspect fleet-db-app-db --format "{{json .Config.Env}}{{println}}{{json .Config.Labels}}"; ls -la ~/.fleet/secrets/*/'
+     ```
+   - Verify the application role is non-superuser and can create tables, while
+     its TCP connections require SCRAM:
+     ```bash
+     ssh -i ~/.ssh/fleet_multipass_ed25519 fleet@192.168.252.2 \
+       'docker exec fleet-db-app-db psql -U fleet_admin -d <database> -tAc "SELECT rolsuper, rolcreatedb, rolcreaterole FROM pg_roles WHERE rolname = '\''fleet_app'\''"; docker exec fleet-db-app-db grep -E "^(host|local)[[:space:]]" /var/lib/postgresql/data/pg_hba.conf'
+     ```
+5. SQL console and persistence:
+   - Open **SQL console**, run `CREATE TABLE items (id serial primary key, name text); INSERT INTO items (name) VALUES ('alpha');`
+     then `SELECT name FROM items;` → returns `alpha`. The console uses the
+     restricted application role, a 30-second statement timeout and bounded
+     output.
+   - Click **Stop** / **Start** and verify the row remains.
+   - Click **Remove instance (keep data)**; the card shows `container removed`
+     and the volume remains. Click **Recreate**; after healthy, `SELECT` still
+     returns `alpha`.
+   - Click **Recreate** directly and verify persistence through container
+     recreation, then restart Fleet and the VM: Fleet reconnects, shows the
+     resource as `running (healthy)`, and reopens the tunnel if it was enabled.
+   - Verify retries do not duplicate resources or volumes: creating a resource
+     with an existing name fails, and a failed provision cleans up its container,
+     volume and secret directory.
+6. Application-container connectivity:
+   - Connect an application container on a different host using the overlay
+     alias `db`:
+     ```bash
+     ssh -i ~/.ssh/fleet_multipass_ed25519 fleet@192.168.252.2 \
+       'docker run --rm --network fleet-res-net -e PGPASSWORD=<app password> postgres:17-alpine psql -h db -U fleet_app -d <database> -tAc "SELECT name FROM items"'
+     ```
+     It must return `alpha`; wrong passwords must fail. Repeat from
+     `fleet-worker` to confirm cross-device communication when the database is
+     on `fleet-ubuntu` (and vice versa).
+7. Logs/connection details:
+   - Click **Logs** and **Refresh logs** to view container output; confirm no
+     passwords or connection URIs are printed by Fleet.
+   - Click **Disconnect tunnel**; local connection details disappear while the
+     overlay alias continues to work.
+8. Deletion semantics:
+   - Click **Delete data** and type a wrong name: rejected inline.
+   - Type the exact resource name and confirm: the container, persistent volume
+     and secret directory are removed. Verify `docker ps -a`, `docker volume ls`
+     and `~/.fleet/secrets` no longer show the resource.
+
+### Object storage
+
+1. Open **Storage**:
    - Enter a name such as `app-storage`, select `fleet-ubuntu`, choose
      `fleet-res-net` with alias `s3`, and click **Create MinIO object storage**.
    - Wait for `running (healthy)`. Confirm the card shows the region
@@ -294,30 +358,25 @@ Steps in Fleet:
      **Recreate** and confirm.
    - Reopen/reload the bucket: the object must still exist with the same
      content (also verifiable through the S3 API client from the UI).
-3. Connect an application container to both resources over the overlay
-   aliases from `fleet-ubuntu`:
+2. Connect an application container on the overlay network:
 
 ```bash
-# Database (password from the Databases card)
-docker run --rm --network fleet-res-net -e PGPASSWORD=<password> \
-  postgres:16-alpine psql -h db -U fleet -d <database> -c 'SELECT name FROM items;'
-
-# Object storage (keys from the Storage card)
 docker run --rm --network fleet-res-net --entrypoint sh bitnamilegacy/minio:latest -c \
   'mc alias set app http://s3:9000 <accessKey> <secretKey> >/dev/null && mc ls app/test-bucket'
 ```
 
-The SQL query should return `alpha`, and `mc` should list `test-bucket`.
-4. Deletion authorization and cleanup:
+`mc` should list `test-bucket`.
+
+3. Deletion authorization and cleanup:
    - Try deleting a non-empty bucket: the operation fails with
      `BucketNotEmpty`.
    - Delete the object (**Delete object**, confirm), then delete the bucket:
      first type a wrong bucket name in the inline confirmation and confirm it is
      rejected, then type the exact bucket name.
-   - Click **Delete data & resource**: typing the wrong name must be rejected
-     inline; typing the exact resource name deletes the container and persistent
-     volume. Repeat for the database; verify `docker ps -a` and
-     `docker volume ls` no longer show the `fleet-db-*`/`fleet-s3-*` resources.
+   - Click **Delete data**: typing the wrong name must be rejected inline;
+     typing the exact resource name deletes the container and persistent
+     volume. Verify `docker ps -a` and `docker volume ls` no longer show the
+     `fleet-s3-*` resources.
 
 ## Phase 7 verification (policies and optional local AI)
 

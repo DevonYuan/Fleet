@@ -738,7 +738,17 @@ export interface WorkloadUpdatedEvent {
 }
 
 export type ManagedResourceKind = 'postgres' | 's3'
-export type ManagedResourceAction = 'start' | 'stop' | 'restart' | 'recreate' | 'remove'
+export type ManagedResourceAction =
+  | 'start'
+  | 'stop'
+  | 'restart'
+  | 'recreate'
+  | 'remove'
+  | 'remove-instance'
+  | 'delete-data'
+  | 'open-tunnel'
+  | 'close-tunnel'
+  | 'test-connection'
 
 export interface PostgresResourceInfo {
   username: string
@@ -747,6 +757,8 @@ export interface PostgresResourceInfo {
   localPort?: number
   connectionString?: string
   aliasConnectionString?: string
+  tunnelOpen?: boolean
+  ready?: boolean
 }
 
 export interface S3ResourceInfo {
@@ -778,6 +790,13 @@ export interface ManagedResourceView {
   networkName?: string
   networkAlias?: string
   hostPort?: number
+  version?: number
+  imageDigest?: string
+  containerId?: string
+  estimatedStorageGb?: number
+  storageUsageMb?: number
+  storageWarning?: string
+  tunnelOpen?: boolean
   createdAt: string
   updatedAt: string
   postgres?: PostgresResourceInfo
@@ -786,11 +805,16 @@ export interface ManagedResourceView {
 
 export interface ResourceCreateDatabaseRequest {
   name: string
-  deviceId: string
+  databaseName?: string
+  version?: number
+  estimatedStorageGb?: number
+  deviceId?: string
   networkName?: string
   networkAlias?: string
   cpus?: number
   memoryMb?: number
+  adminPassword?: string
+  appPassword?: string
 }
 
 export interface ResourceCreateStorageRequest {

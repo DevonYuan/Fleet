@@ -71,6 +71,34 @@
   color: var(--muted);
 }
 
+.resources-warning {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, #b45309 50%, var(--line));
+  border-radius: 6px;
+  background: color-mix(in srgb, #b45309 9%, var(--bg));
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: var(--fg);
+}
+
+.resources-advanced {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 8px 10px;
+}
+
+.resources-advanced summary {
+  cursor: pointer;
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.resources-advanced[open] summary {
+  margin-bottom: 8px;
+  color: var(--fg);
+}
+
 .resource-card {
   gap: 9px;
 }

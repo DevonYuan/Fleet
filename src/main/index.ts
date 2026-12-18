@@ -514,6 +514,8 @@ app.whenReady().then(() => {
       void checkDockerEnvironment(status.deviceId, true)
         .then(() => reconcileAllWorkloads())
         .catch(() => undefined)
+      // Refresh managed resource state and restore enabled local tunnels.
+      void getResourcesOverview().catch(() => undefined)
     } else {
       closeDeviceTunnels(status.deviceId)
       if (status.state !== 'connecting') {

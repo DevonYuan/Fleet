@@ -660,7 +660,8 @@ function buildReservations(store: WorkloadStore): Map<string, Reservation> {
 }
 
 async function buildDeviceCapacities(
-  reservations: Map<string, Reservation>
+  reservations: Map<string, Reservation>,
+  appliesTo: 'workloads' | 'databases' | 'storage' = 'workloads'
 ): Promise<DeviceCapacity[]> {
   const devices = await listPairedDevices()
   const results: DeviceCapacity[] = []
@@ -680,7 +681,7 @@ async function buildDeviceCapacities(
     const reservation = reservations.get(device.id) ?? { cpus: 0, memoryMb: 0 }
     const policyEvaluation = await evaluateDevicePolicies({
       deviceId: device.id,
-      appliesTo: 'workloads'
+      appliesTo
     })
     const reservedCpus = reservation.cpus + policyEvaluation.reservedCpus
     const reservedMemoryMb = reservation.memoryMb + policyEvaluation.reservedMemoryMb
@@ -715,6 +716,158 @@ async function buildDeviceCapacities(
     (a, b) => a.device.name.localeCompare(b.device.name) || a.device.id.localeCompare(b.device.id)
   )
   return results
+}
+
+export interface ResourcePlacementInput {
+  appliesTo: 'databases' | 'storage'
+  deviceId?: string
+  cpus?: number
+  memoryMb?: number
+  estimatedStorageGb?: number
+  supportedArches?: string[]
+}
+
+export interface ResourcePlacementResult {
+  ok: boolean
+  deviceId?: string
+  deviceName?: string
+  reason?: string
+  error?: string
+}
+
+/**
+ * Selects a device for a persistent managed resource using the same policy,
+ * reservation and capacity data as workload scheduling. Persistent resources
+ * are pinned to the selected host, so auto placement prefers hosts with the
+ * most unreserved capacity.
+ */
+export async function selectResourcePlacement(
+  input: ResourcePlacementInput
+): Promise<ResourcePlacementResult> {
+  const policyConflicts = await getPolicyConflicts(input.appliesTo)
+  if (policyConflicts.length > 0) {
+    return {
+      ok: false,
+      error: `Policy conflict: ${policyConflicts.map((conflict) => conflict.message).join(' ')}`
+    }
+  }
+
+  const store = await withStoreLock(async () => readStore())
+  const reservations = buildReservations(store)
+  const capacities = await buildDeviceCapacities(reservations, input.appliesTo)
+  const explicitDeviceId = input.deviceId?.trim() || undefined
+  const supportedArches = input.supportedArches?.map((arch) => normalizeArch(arch)).filter(Boolean) as
+    | string[]
+    | undefined
+  const requiredStorageGb = input.estimatedStorageGb
+  const eligible: DeviceCapacity[] = []
+  const messages: string[] = []
+  let explicitFailure: string | undefined
+
+  for (const capacity of capacities) {
+    if (explicitDeviceId && capacity.device.id !== explicitDeviceId) continue
+    const reasons: string[] = []
+    if (!capacity.connected) {
+      reasons.push(`Device is ${capacity.connectionState}.`)
+    } else if (!capacity.dockerAvailable) {
+      const environment = getDockerEnvironment(capacity.device.id)
+      reasons.push(environment.error ?? `Docker is not available (${capacity.dockerState}).`)
+    }
+    const arch = capacity.architecture
+    if (!capacity.policyAllowed) {
+      const prohibition = capacity.policyProhibitionReasons.join(' ')
+      reasons.push(
+        explicitDeviceId
+          ? `The selected device is prohibited by policy: ${prohibition}`
+          : `Prohibited by policy: ${prohibition}`
+      )
+    }
+    if (supportedArches && supportedArches.length > 0) {
+      if (!arch) reasons.push('Device architecture is unknown.')
+      else if (!supportedArches.includes(arch)) {
+        reasons.push(
+          `Architecture ${capacity.device.arch ?? arch} is not supported (supported: ${supportedArches.join(', ')}).`
+        )
+      }
+    }
+    if (input.cpus !== undefined) {
+      if (capacity.cores === undefined || capacity.availableCpus === undefined) {
+        reasons.push('CPU capacity is unknown.')
+      } else if (capacity.availableCpus + 1e-9 < input.cpus) {
+        const notes = capacity.policyReserveNotes.length > 0
+          ? ` ${capacity.policyReserveNotes.join(' ')}`
+          : ''
+        reasons.push(
+          `Only ${formatNumber(capacity.availableCpus)} CPU is unreserved; the request needs ${input.cpus}.${notes}`
+        )
+      }
+    }
+    if (input.memoryMb !== undefined) {
+      if (capacity.totalMemoryMb === undefined || capacity.availableMemoryMb === undefined) {
+        reasons.push('Memory capacity is unknown.')
+      } else if (capacity.availableMemoryMb < input.memoryMb) {
+        const notes = capacity.policyReserveNotes.length > 0
+          ? ` ${capacity.policyReserveNotes.join(' ')}`
+          : ''
+        reasons.push(
+          `Only ${capacity.availableMemoryMb} MB of memory is unreserved; the request needs ${input.memoryMb} MB.${notes}`
+        )
+      }
+    }
+    if (requiredStorageGb !== undefined) {
+      if (typeof capacity.device.freeDiskGb !== 'number' || !Number.isFinite(capacity.device.freeDiskGb)) {
+        reasons.push('Free disk space is unknown.')
+      } else if (capacity.device.freeDiskGb < requiredStorageGb) {
+        reasons.push(
+          `Only ${capacity.device.freeDiskGb} GB of disk is free; the resource needs about ${requiredStorageGb} GB.`
+        )
+      }
+    }
+
+    if (reasons.length === 0) {
+      eligible.push(capacity)
+    } else if (explicitDeviceId) {
+      explicitFailure =
+        reasons.find((reason) => reason.startsWith('The selected device is prohibited by policy:')) ??
+        reasons.join(' ')
+    } else {
+      messages.push(`${capacity.device.name}: ${reasons.join(' ')}`)
+    }
+  }
+
+  if (explicitDeviceId && !capacities.some((capacity) => capacity.device.id === explicitDeviceId)) {
+    return { ok: false, deviceId: explicitDeviceId, error: 'The selected device is no longer paired.' }
+  }
+  if (explicitDeviceId && eligible.length === 0) {
+    return {
+      ok: false,
+      deviceId: explicitDeviceId,
+      error: explicitFailure ?? 'The selected device is not eligible for this resource.'
+    }
+  }
+  if (eligible.length === 0) {
+    return {
+      ok: false,
+      error: `No eligible device can host the resource. ${messages.join(' ')}`.trim()
+    }
+  }
+
+  const sorted = [...eligible].sort((a, b) => {
+    const scoreDiff = totalRankScore(b) - totalRankScore(a)
+    if (Math.abs(scoreDiff) > 1e-9) return scoreDiff
+    return a.device.name.localeCompare(b.device.name) || a.device.id.localeCompare(b.device.id)
+  })
+  const chosen = explicitDeviceId
+    ? sorted.find((capacity) => capacity.device.id === explicitDeviceId) ?? sorted[0]
+    : sorted[0]
+  const preferenceNote =
+    chosen.preferenceNotes.length > 0 ? ` ${chosen.preferenceNotes.join(' ')}` : ''
+  const reason = explicitDeviceId
+    ? `Selected device ${chosen.device.name}.${preferenceNote}`
+    : `Selected ${chosen.device.name} with the most unreserved capacity (score ${totalRankScore(
+        chosen
+      ).toFixed(2)}).${preferenceNote}`
+  return { ok: true, deviceId: chosen.device.id, deviceName: chosen.device.name, reason }
 }
 
 function totalRankScore(capacity: DeviceCapacity): number {

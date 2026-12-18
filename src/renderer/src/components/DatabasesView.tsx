@@ -19,7 +19,14 @@ interface SqlState {
   error?: string
 }
 
+interface LogsState {
+  loading: boolean
+  logs?: string
+  error?: string
+}
+
 const RESOURCE_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/
+const DATABASE_NAME_PATTERN = /^[a-z_][a-z0-9_]{0,62}$/
 
 function errorText(error: unknown, fallback: string): string {
   return error instanceof Error && error.message ? error.message : fallback
@@ -53,11 +60,16 @@ export function DatabasesView(): React.JSX.Element {
   const [overlayNetworks, setOverlayNetworks] = useState<OverlayNetworkInfo[]>([])
 
   const [name, setName] = useState('')
-  const [deviceId, setDeviceId] = useState('')
+  const [databaseName, setDatabaseName] = useState('')
+  const [version, setVersion] = useState('17')
+  const [estimatedStorageGb, setEstimatedStorageGb] = useState('2')
+  const [deviceId, setDeviceId] = useState('auto')
   const [networkName, setNetworkName] = useState('')
   const [networkAlias, setNetworkAlias] = useState('')
   const [cpus, setCpus] = useState('')
   const [memoryMb, setMemoryMb] = useState('')
+  const [adminPassword, setAdminPassword] = useState('')
+  const [appPassword, setAppPassword] = useState('')
   const [creating, setCreating] = useState(false)
   const [formError, setFormError] = useState('')
   const [formSuccess, setFormSuccess] = useState('')
@@ -74,6 +86,9 @@ export function DatabasesView(): React.JSX.Element {
     Record<string, { value: string; error?: string }>
   >({})
   const [copyNote, setCopyNote] = useState('')
+  const [revealPassword, setRevealPassword] = useState<Record<string, boolean>>({})
+  const [logsOpen, setLogsOpen] = useState<Record<string, boolean>>({})
+  const [logsStates, setLogsStates] = useState<Record<string, LogsState>>({})
 
   async function refreshResources(silent = false): Promise<void> {
     if (!api?.getResourcesOverview) {
@@ -102,9 +117,9 @@ export function DatabasesView(): React.JSX.Element {
       const snapshots = await api.getDeviceSnapshots()
       setDevices(snapshots)
       setDeviceId((previous) => {
+        if (previous === 'auto') return previous
         if (previous && snapshots.some((item) => item.device.id === previous)) return previous
-        const connected = snapshots.find((item) => item.status.state === 'connected')
-        return (connected ?? snapshots[0])?.device.id ?? ''
+        return 'auto'
       })
       if (typeof api.listOverlayNetworks === 'function') {
         const connected = snapshots.find((item) => item.status.state === 'connected')
@@ -154,17 +169,42 @@ export function DatabasesView(): React.JSX.Element {
     }
     const trimmedName = name.trim()
     if (!trimmedName) {
-      setFormError('Enter a database name.')
+      setFormError('Enter a resource name.')
       return
     }
     if (!RESOURCE_NAME_PATTERN.test(trimmedName)) {
       setFormError(
-        'Names must start with a letter or digit and may contain letters, digits, spaces, periods, underscores and hyphens (64 characters max).'
+        'Resource names must start with a letter or digit and may contain letters, digits, spaces, periods, underscores and hyphens (64 characters max).'
       )
       return
     }
-    if (!deviceId) {
-      setFormError('Select a target device.')
+    const trimmedDatabaseName = databaseName.trim()
+    if (trimmedDatabaseName && !DATABASE_NAME_PATTERN.test(trimmedDatabaseName)) {
+      setFormError(
+        'The PostgreSQL database name must start with a lowercase letter or underscore and contain only lowercase letters, digits and underscores (63 characters max).'
+      )
+      return
+    }
+    const parsedVersion = Number.parseInt(version, 10)
+    if (!Number.isInteger(parsedVersion) || parsedVersion <= 0) {
+      setFormError('Select a supported PostgreSQL version.')
+      return
+    }
+    let estimatedStorageValue: number | undefined
+    if (estimatedStorageGb.trim()) {
+      const parsed = Number(estimatedStorageGb.trim())
+      if (!Number.isFinite(parsed) || parsed <= 0) {
+        setFormError('Estimated storage must be a positive number of gigabytes.')
+        return
+      }
+      estimatedStorageValue = parsed
+    }
+    if (adminPassword && (adminPassword.length < 8 || adminPassword.length > 128)) {
+      setFormError('The administrator password must be 8–128 characters, or left blank to generate one.')
+      return
+    }
+    if (appPassword && (appPassword.length < 8 || appPassword.length > 128)) {
+      setFormError('The application password must be 8–128 characters, or left blank to generate one.')
       return
     }
 
@@ -193,12 +233,19 @@ export function DatabasesView(): React.JSX.Element {
     try {
       const result = await api.createDatabase({
         name: trimmedName,
-        deviceId,
+        ...(trimmedDatabaseName ? { databaseName: trimmedDatabaseName } : {}),
+        version: parsedVersion,
+        ...(estimatedStorageValue !== undefined
+          ? { estimatedStorageGb: estimatedStorageValue }
+          : {}),
+        deviceId: deviceId || 'auto',
         ...(networkName
           ? { networkName, ...(networkAlias.trim() ? { networkAlias: networkAlias.trim() } : {}) }
           : {}),
         ...(cpusValue !== undefined ? { cpus: cpusValue } : {}),
-        ...(memoryValue !== undefined ? { memoryMb: memoryValue } : {})
+        ...(memoryValue !== undefined ? { memoryMb: memoryValue } : {}),
+        ...(adminPassword ? { adminPassword } : {}),
+        ...(appPassword ? { appPassword } : {})
       })
       if (!result.ok || !result.resource) {
         setFormError(result.error ?? 'Unable to provision the database.')
@@ -206,9 +253,12 @@ export function DatabasesView(): React.JSX.Element {
       }
       const created = result.resource
       setResources((previous) => [created, ...previous.filter((item) => item.id !== created.id)])
-      setFormSuccess(result.output ?? `Database “${created.name}” is running on ${created.deviceName}.`)
+      setFormSuccess(result.output ?? `Database “${created.name}” is ready on ${created.deviceName}.`)
       setName('')
+      setDatabaseName('')
       setNetworkAlias('')
+      setAdminPassword('')
+      setAppPassword('')
       void refreshResources(true)
     } catch (error) {
       setFormError(errorText(error, 'Unable to provision the database.'))
@@ -219,14 +269,20 @@ export function DatabasesView(): React.JSX.Element {
 
   async function runAction(
     resource: ManagedResourceView,
-    action: ManagedResourceAction | 'remove',
+    action: ManagedResourceAction,
     confirmName?: string
   ): Promise<void> {
     if (!api?.resourceAction || pending) return
-    if (action === 'remove' && !confirmName) return
+    if ((action === 'remove' || action === 'delete-data') && !confirmName) return
     if (action === 'recreate') {
       const confirmed = window.confirm(
         `Recreate the container for “${resource.name}”?\n\nThe persistent volume “${resource.volumeName}” and credentials are preserved, so data survives. The database is briefly unavailable.`
+      )
+      if (!confirmed) return
+    }
+    if (action === 'remove-instance') {
+      const confirmed = window.confirm(
+        `Remove the container for “${resource.name}”?\n\nThe persistent volume “${resource.volumeName}” and all data are kept. Use Recreate to start a new container against the same data.`
       )
       if (!confirmed) return
     }
@@ -240,9 +296,11 @@ export function DatabasesView(): React.JSX.Element {
       const result = await api.resourceAction({
         resourceId: resource.id,
         action,
-        ...(action === 'remove' ? { confirmed: true, confirmName } : {})
+        ...((action === 'remove' || action === 'delete-data') && confirmName
+          ? { confirmed: true, confirmName }
+          : {})
       })
-      if (action === 'remove' && result.ok) {
+      if ((action === 'remove' || action === 'delete-data') && result.ok) {
         setResources((previous) => previous.filter((item) => item.id !== resource.id))
         setFormSuccess(`Database “${resource.name}” and its persistent data were deleted.`)
         return
@@ -263,10 +321,15 @@ export function DatabasesView(): React.JSX.Element {
         }))
         return
       }
+      const labels: Record<string, string> = {
+        recreate: `Recreated “${resource.name}” while preserving its data volume.`,
+        'remove-instance': `Removed the container for “${resource.name}”; its data volume was kept.`,
+        'open-tunnel': `Local tunnel connected for “${resource.name}”.`,
+        'close-tunnel': `Local tunnel disconnected for “${resource.name}”.`,
+        'test-connection': result.output ?? `Connection test succeeded for “${resource.name}”.`
+      }
       const label =
-        action === 'recreate'
-          ? `Recreated “${resource.name}” while preserving its data volume.`
-          : `${action[0].toUpperCase()}${action.slice(1)} completed for “${resource.name}”.`
+        labels[action] ?? `${action[0].toUpperCase()}${action.slice(1)} completed for “${resource.name}”.`
       setMessages((previous) => ({
         ...previous,
         [resource.id]: { kind: 'success', text: label }
@@ -283,6 +346,40 @@ export function DatabasesView(): React.JSX.Element {
     } finally {
       setPending(null)
     }
+  }
+
+  async function loadLogs(resource: ManagedResourceView): Promise<void> {
+    if (!api?.getContainerLogs) return
+    setLogsStates((previous) => ({
+      ...previous,
+      [resource.id]: { loading: true, logs: previous[resource.id]?.logs, error: undefined }
+    }))
+    try {
+      const result = await api.getContainerLogs(resource.deviceId, resource.containerName, 100)
+      setLogsStates((previous) => ({
+        ...previous,
+        [resource.id]: {
+          loading: false,
+          logs: result.logs ?? '',
+          error: result.ok ? undefined : result.error ?? 'Unable to load container logs.'
+        }
+      }))
+    } catch (error) {
+      setLogsStates((previous) => ({
+        ...previous,
+        [resource.id]: {
+          loading: false,
+          logs: previous[resource.id]?.logs ?? '',
+          error: errorText(error, 'Unable to load container logs.')
+        }
+      }))
+    }
+  }
+
+  function toggleLogs(resource: ManagedResourceView): void {
+    const next = !logsOpen[resource.id]
+    setLogsOpen((previous) => ({ ...previous, [resource.id]: next }))
+    if (next) void loadLogs(resource)
   }
 
   async function runSql(resource: ManagedResourceView): Promise<void> {
@@ -355,7 +452,7 @@ export function DatabasesView(): React.JSX.Element {
       return
     }
     cancelDelete(resource.id)
-    void runAction(resource, 'remove', entry.value.trim())
+    void runAction(resource, 'delete-data', entry.value.trim())
   }
 
   function toggleSql(resourceId: string): void {
@@ -368,10 +465,11 @@ export function DatabasesView(): React.JSX.Element {
         <div className="eyebrow">Databases</div>
         <h1>Managed PostgreSQL databases</h1>
         <p>
-          Provision a PostgreSQL database on a connected device. Databases are pinned to their host
-          with a persistent volume and generated credentials. Recreating the container keeps the
-          volume and data; deleting the resource requires typing its exact name and permanently
-          removes the data.
+          Provision a PostgreSQL database on a connected device or let Fleet place it on the best
+          eligible host. Databases are pinned to their host with a private persistent volume, an
+          administrator credential stored on the device and a restricted application role. Local
+          access uses an on-demand SSH tunnel; removing an instance keeps data, while deleting data
+          requires typing the exact resource name.
         </p>
       </header>
 
@@ -394,10 +492,10 @@ export function DatabasesView(): React.JSX.Element {
           <form className="containers-form" onSubmit={(event) => void handleCreate(event)}>
             <div className="resources-row-2">
               <label className="containers-field">
-                <span>Database name</span>
+                <span>Resource name</span>
                 <input
                   type="text"
-                  aria-label="Database name"
+                  aria-label="Resource name"
                   value={name}
                   onChange={(event) => setName(event.target.value)}
                   placeholder="orders-db"
@@ -415,6 +513,7 @@ export function DatabasesView(): React.JSX.Element {
                   onChange={(event) => setDeviceId(event.target.value)}
                   disabled={creating}
                 >
+                  <option value="auto">Auto (best eligible device)</option>
                   {devices.map((device) => (
                     <option key={device.device.id} value={device.device.id}>
                       {deviceOptionLabel(device)}
@@ -425,6 +524,73 @@ export function DatabasesView(): React.JSX.Element {
             </div>
 
             <div className="resources-row-2">
+              <label className="containers-field">
+                <span>PostgreSQL database name (optional)</span>
+                <input
+                  type="text"
+                  aria-label="PostgreSQL database name"
+                  value={databaseName}
+                  onChange={(event) => setDatabaseName(event.target.value)}
+                  placeholder="app_orders_db"
+                  spellCheck={false}
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  disabled={creating}
+                />
+              </label>
+              <label className="containers-field">
+                <span>PostgreSQL version</span>
+                <select
+                  aria-label="PostgreSQL version"
+                  value={version}
+                  onChange={(event) => setVersion(event.target.value)}
+                  disabled={creating}
+                >
+                  <option value="17">PostgreSQL 17 (official image)</option>
+                </select>
+              </label>
+            </div>
+
+            <div className="resources-row-2">
+              <label className="containers-field">
+                <span>Estimated storage GB</span>
+                <input
+                  type="text"
+                  aria-label="Estimated storage GB"
+                  value={estimatedStorageGb}
+                  onChange={(event) => setEstimatedStorageGb(event.target.value)}
+                  placeholder="2"
+                  inputMode="decimal"
+                  disabled={creating}
+                />
+              </label>
+              <label className="containers-field">
+                <span>CPU limit (optional)</span>
+                <input
+                  type="text"
+                  aria-label="CPU limit"
+                  value={cpus}
+                  onChange={(event) => setCpus(event.target.value)}
+                  placeholder="0.5"
+                  inputMode="decimal"
+                  disabled={creating}
+                />
+              </label>
+            </div>
+
+            <div className="resources-row-2">
+              <label className="containers-field">
+                <span>Memory MB (optional)</span>
+                <input
+                  type="text"
+                  aria-label="Memory MB"
+                  value={memoryMb}
+                  onChange={(event) => setMemoryMb(event.target.value)}
+                  placeholder="256"
+                  inputMode="numeric"
+                  disabled={creating}
+                />
+              </label>
               <label className="containers-field">
                 <span>Overlay network (optional)</span>
                 <select
@@ -442,6 +608,9 @@ export function DatabasesView(): React.JSX.Element {
                   ))}
                 </select>
               </label>
+            </div>
+
+            <div className="resources-row-2">
               <label className="containers-field">
                 <span>Network alias</span>
                 <input
@@ -458,37 +627,42 @@ export function DatabasesView(): React.JSX.Element {
               </label>
             </div>
 
-            <div className="resources-row-2">
-              <label className="containers-field">
-                <span>CPU limit (optional)</span>
-                <input
-                  type="text"
-                  aria-label="CPU limit"
-                  value={cpus}
-                  onChange={(event) => setCpus(event.target.value)}
-                  placeholder="0.5"
-                  inputMode="decimal"
-                  disabled={creating}
-                />
-              </label>
-              <label className="containers-field">
-                <span>Memory MB (optional)</span>
-                <input
-                  type="text"
-                  aria-label="Memory MB"
-                  value={memoryMb}
-                  onChange={(event) => setMemoryMb(event.target.value)}
-                  placeholder="256"
-                  inputMode="numeric"
-                  disabled={creating}
-                />
-              </label>
-            </div>
+            <details className="resources-advanced">
+              <summary>Custom credentials (optional)</summary>
+              <div className="resources-row-2">
+                <label className="containers-field">
+                  <span>Administrator password</span>
+                  <input
+                    type="password"
+                    aria-label="Administrator password"
+                    value={adminPassword}
+                    onChange={(event) => setAdminPassword(event.target.value)}
+                    placeholder="Generated if blank"
+                    autoComplete="new-password"
+                    disabled={creating}
+                  />
+                </label>
+                <label className="containers-field">
+                  <span>Application password</span>
+                  <input
+                    type="password"
+                    aria-label="Application password"
+                    value={appPassword}
+                    onChange={(event) => setAppPassword(event.target.value)}
+                    placeholder="Generated if blank"
+                    autoComplete="new-password"
+                    disabled={creating}
+                  />
+                </label>
+              </div>
+            </details>
 
             <p className="resources-note">
-              The database uses image <code>postgres:16-alpine</code>, a generated password, a
-              persistent volume, and a loopback-only port exposed through an SSH tunnel. Attach an
-              overlay network to let containers on other devices reach it by alias.
+              Provisioned with the official <code>postgres:17-alpine</code> image pinned to its
+              deployed digest, a private persistent volume, an administrator credential stored on
+              the host, and a restricted application role. The port is published on loopback only
+              and exposed through an on-demand SSH tunnel. Estimated storage is checked against free
+              disk on the host during placement.
             </p>
 
             {formError && (
@@ -505,7 +679,7 @@ export function DatabasesView(): React.JSX.Element {
             <button
               className="containers-btn primary"
               type="submit"
-              disabled={creating || !name.trim() || !deviceId}
+              disabled={creating || !name.trim()}
             >
               {creating ? 'Provisioning database…' : 'Create PostgreSQL database'}
             </button>
@@ -540,13 +714,28 @@ export function DatabasesView(): React.JSX.Element {
                 const running = resource.state === 'running'
                 const sqlVisible = Boolean(sqlOpen[resource.id])
                 const sqlState = sqlStates[resource.id]
+                const logsVisible = Boolean(logsOpen[resource.id])
+                const logsState = logsStates[resource.id]
+                const passwordRevealed = Boolean(revealPassword[resource.id])
+                const storageLabel =
+                  resource.storageUsageMb !== undefined
+                    ? `${resource.storageUsageMb} MB used${
+                        resource.estimatedStorageGb !== undefined
+                          ? ` / ~${resource.estimatedStorageGb} GB allocated`
+                          : ''
+                      }`
+                    : resource.estimatedStorageGb !== undefined
+                      ? `~${resource.estimatedStorageGb} GB estimated`
+                      : undefined
                 return (
                   <article className="container-card resource-card" key={resource.id}>
                     <div className="container-card-head">
                       <div className="container-title">
                         <h3>
                           {resource.name}
-                          <span className="resource-kind-badge">PostgreSQL</span>
+                          <span className="resource-kind-badge">
+                            PostgreSQL{resource.version ? ` ${resource.version}` : ''}
+                          </span>
                         </h3>
                         <p>
                           {resource.deviceName} · {resource.containerName} · volume{' '}
@@ -564,6 +753,15 @@ export function DatabasesView(): React.JSX.Element {
 
                     <div className="resource-meta">
                       <span>ID {resource.id.slice(0, 12)}</span>
+                      <span>{resource.deviceName}</span>
+                      {resource.version && <span>PostgreSQL {resource.version}</span>}
+                      <span>
+                        connection{' '}
+                        {resource.tunnelOpen
+                          ? `tunnel connected on 127.0.0.1:${postgres?.localPort ?? '?'}`
+                          : 'local tunnel closed'}
+                      </span>
+                      {storageLabel && <span>storage {storageLabel}</span>}
                       {resource.networkName && (
                         <span>
                           network {resource.networkName}
@@ -573,6 +771,12 @@ export function DatabasesView(): React.JSX.Element {
                       {resource.hostPort && <span>loopback port {resource.hostPort}</span>}
                       <span>{resource.state}</span>
                     </div>
+
+                    {resource.storageWarning && (
+                      <p className="resources-warning" role="status">
+                        {resource.storageWarning}
+                      </p>
+                    )}
 
                     {resource.lastError && (
                       <p className="containers-error resource-error">{resource.lastError}</p>
@@ -609,7 +813,21 @@ export function DatabasesView(): React.JSX.Element {
                         <div>
                           <dt>Password</dt>
                           <dd>
-                            <code>{postgres.password}</code>
+                            <code>
+                              {passwordRevealed ? postgres.password : '••••••••••••'}
+                            </code>
+                            <button
+                              className="resource-copy"
+                              type="button"
+                              onClick={() =>
+                                setRevealPassword((previous) => ({
+                                  ...previous,
+                                  [resource.id]: !previous[resource.id]
+                                }))
+                              }
+                            >
+                              {passwordRevealed ? 'Hide' : 'Reveal'}
+                            </button>
                             <button
                               className="resource-copy"
                               type="button"
@@ -642,7 +860,9 @@ export function DatabasesView(): React.JSX.Element {
                               </>
                             ) : (
                               <span className="resources-muted-inline">
-                                Available when the device is connected and the database is running.
+                                {resource.tunnelOpen
+                                  ? 'The local tunnel is active, but the database is not ready.'
+                                  : 'Connect the local SSH tunnel to reach 127.0.0.1 from this computer.'}
                               </span>
                             )}
                           </dd>
@@ -708,11 +928,38 @@ export function DatabasesView(): React.JSX.Element {
                           className="containers-btn primary small"
                           type="button"
                           onClick={() => void runAction(resource, 'start')}
-                          disabled={busy}
+                          disabled={busy || resource.state === 'offline' || resource.state === 'missing'}
                         >
                           {pendingAction === 'start' ? 'Starting…' : 'Start'}
                         </button>
                       )}
+                      {resource.tunnelOpen ? (
+                        <button
+                          className="containers-btn secondary small"
+                          type="button"
+                          onClick={() => void runAction(resource, 'close-tunnel')}
+                          disabled={busy}
+                        >
+                          {pendingAction === 'close-tunnel' ? 'Disconnecting…' : 'Disconnect tunnel'}
+                        </button>
+                      ) : (
+                        <button
+                          className="containers-btn secondary small"
+                          type="button"
+                          onClick={() => void runAction(resource, 'open-tunnel')}
+                          disabled={busy || resource.state === 'offline' || resource.state === 'missing'}
+                        >
+                          {pendingAction === 'open-tunnel' ? 'Connecting…' : 'Connect tunnel'}
+                        </button>
+                      )}
+                      <button
+                        className="containers-btn secondary small"
+                        type="button"
+                        onClick={() => void runAction(resource, 'test-connection')}
+                        disabled={busy || !running}
+                      >
+                        {pendingAction === 'test-connection' ? 'Testing…' : 'Test connection'}
+                      </button>
                       <button
                         className="containers-btn secondary small"
                         type="button"
@@ -724,20 +971,30 @@ export function DatabasesView(): React.JSX.Element {
                       <button
                         className="containers-btn secondary small"
                         type="button"
+                        onClick={() => void runAction(resource, 'remove-instance')}
+                        disabled={busy || resource.state === 'missing' || resource.state === 'offline'}
+                      >
+                        {pendingAction === 'remove-instance' ? 'Removing…' : 'Remove instance (keep data)'}
+                      </button>
+                      <button
+                        className="containers-btn secondary small"
+                        type="button"
                         onClick={() => requestDelete(resource)}
                         disabled={busy}
                       >
-                        {pendingAction === 'remove' ? 'Deleting…' : 'Delete data & resource'}
+                        {pendingAction === 'delete-data' || pendingAction === 'remove'
+                          ? 'Deleting…'
+                          : 'Delete data'}
                       </button>
                     </div>
 
                     {deleteConfirm[resource.id] && (
                       <div className="resource-delete-panel">
                         <p className="resources-note">
-                          Deleting “{resource.name}” permanently deletes its container and
-                          persistent volume “{resource.volumeName}”, including all data. This
-                          cannot be undone. Type the exact resource name “{resource.name}” to
-                          confirm.
+                          Deleting data for “{resource.name}” permanently removes its container,
+                          persistent volume “{resource.volumeName}” and stored credentials, including
+                          all data. This cannot be undone. Type the exact resource name “{resource.name}”
+                          to confirm.
                         </p>
                         <div className="resource-delete-row">
                           <input
@@ -784,13 +1041,45 @@ export function DatabasesView(): React.JSX.Element {
                     )}
 
                     <div className="resource-console">
-                      <button
-                        className="containers-btn secondary small"
-                        type="button"
-                        onClick={() => toggleSql(resource.id)}
-                      >
-                        {sqlVisible ? 'Hide SQL console' : 'SQL console'}
-                      </button>
+                      <div className="resource-sql-actions">
+                        <button
+                          className="containers-btn secondary small"
+                          type="button"
+                          onClick={() => toggleSql(resource.id)}
+                        >
+                          {sqlVisible ? 'Hide SQL console' : 'SQL console'}
+                        </button>
+                        <button
+                          className="containers-btn secondary small"
+                          type="button"
+                          onClick={() => toggleLogs(resource)}
+                          disabled={resource.state === 'offline'}
+                        >
+                          {logsVisible ? 'Hide logs' : 'Logs'}
+                        </button>
+                        {logsVisible && (
+                          <button
+                            className="containers-btn secondary small"
+                            type="button"
+                            onClick={() => void loadLogs(resource)}
+                            disabled={logsState?.loading}
+                          >
+                            {logsState?.loading ? 'Loading…' : 'Refresh logs'}
+                          </button>
+                        )}
+                      </div>
+                      {logsVisible && (
+                        <div className="resource-sql-panel">
+                          {logsState?.error && (
+                            <p className="containers-error" role="alert">
+                              {logsState.error}
+                            </p>
+                          )}
+                          <pre className="resource-sql-output">
+                            {logsState?.logs || '(no log output)'}
+                          </pre>
+                        </div>
+                      )}
                       {sqlVisible && (
                         <div className="resource-sql-panel">
                           <label className="containers-field">
