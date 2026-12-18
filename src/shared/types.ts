@@ -915,6 +915,13 @@ export interface S3DeleteObjectRequest {
   confirmed?: boolean
 }
 
+export interface S3SaveObjectResult {
+  ok: boolean
+  path?: string
+  size?: number
+  error?: string
+}
+
 export interface S3OperationResult {
   ok: boolean
   error?: string

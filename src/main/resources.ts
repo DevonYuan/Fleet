@@ -28,7 +28,8 @@ import type {
   S3ListObjectsResult,
   S3ObjectInfo,
   S3OperationResult,
-  S3PutObjectRequest
+  S3PutObjectRequest,
+  S3SaveObjectResult
 } from '../shared/types'
 import {
   checkDockerEnvironment,
@@ -464,6 +465,50 @@ async function buildResourceView(resource: StoredResource): Promise<ManagedResou
         if (health && health !== 'none') view.health = health
         view.status = health ? `${status} (${health})` : status
       }
+    }
+  }
+
+  // Ephemeral loopback ports (hostPort: 0) are reassigned by Docker whenever
+  // the container starts, so resync the actual ports from the running
+  // container before opening tunnels or displaying connection details.
+  if (view.state === 'running') {
+    let portsChanged = false
+    const primaryContainerPort = resource.kind === 'postgres' ? 5432 : 9000
+    const resolvedPrimary = await resolveContainerPort(
+      resource.deviceId,
+      resource.containerName,
+      primaryContainerPort
+    )
+    if (resolvedPrimary !== undefined && resolvedPrimary !== resource.hostPort) {
+      resource.hostPort = resolvedPrimary
+      portsChanged = true
+    }
+    if (resource.kind === 's3') {
+      const resolvedConsole = await resolveContainerPort(
+        resource.deviceId,
+        resource.containerName,
+        9001
+      )
+      if (resolvedConsole !== undefined && resolvedConsole !== resource.consolePort) {
+        resource.consolePort = resolvedConsole
+        portsChanged = true
+      }
+    }
+    if (portsChanged) {
+      resource.updatedAt = nowIso()
+      view.hostPort = resource.hostPort
+      await withStoreLock(async () => {
+        const latest = await readStore()
+        const index = latest.resources.findIndex((item) => item.id === resource.id)
+        if (index >= 0) {
+          latest.resources[index].hostPort = resource.hostPort
+          if (resource.consolePort !== undefined) {
+            latest.resources[index].consolePort = resource.consolePort
+          }
+          latest.resources[index].updatedAt = resource.updatedAt
+          await writeStore(latest)
+        }
+      })
     }
   }
 
@@ -1530,6 +1575,55 @@ export async function getS3Object(request: S3GetObjectRequest): Promise<S3GetObj
         typeof contentTypeHeader === 'string' ? contentTypeHeader : 'application/octet-stream',
       size: response.body.length
     }
+  } catch (requestError) {
+    return {
+      ok: false,
+      error: requestError instanceof Error ? requestError.message : 'Unable to download object.'
+    }
+  }
+}
+
+export async function saveS3Object(request: S3GetObjectRequest): Promise<S3SaveObjectResult> {
+  const { context, error } = await getS3Context(request?.resourceId ?? '')
+  if (!context) return { ok: false, error: error ?? 'S3 resource unavailable.' }
+  const bucketResult = validateBucketName(request?.bucket ?? '')
+  if (bucketResult.error || !bucketResult.bucket) return { ok: false, error: bucketResult.error }
+  const keyResult = validateObjectKey(request?.key ?? '')
+  if (keyResult.error || !keyResult.key) return { ok: false, error: keyResult.error }
+  try {
+    const response = await s3Request(
+      context,
+      'GET',
+      `/${bucketResult.bucket}/${keyResult.key}`
+    )
+    if (response.status !== 200) {
+      return {
+        ok: false,
+        error:
+          response.status === 404
+            ? 'The object was not found.'
+            : s3ErrorMessage(response, `Unable to download object (${response.status}).`)
+      }
+    }
+    const rawName = keyResult.key.split('/').pop() || 'object'
+    const safeName = rawName.replace(/[/\\?%*:|"<>]/g, '_').replace(/[\u0000-\u001f]/g, '_')
+    const filename = safeName && safeName !== '.' && safeName !== '..' ? safeName : 'object'
+    const directory = app.getPath('downloads')
+    await fs.mkdir(directory, { recursive: true })
+    let target = join(directory, filename)
+    const dot = filename.lastIndexOf('.')
+    const stem = dot > 0 ? filename.slice(0, dot) : filename
+    const extension = dot > 0 ? filename.slice(dot) : ''
+    for (let index = 1; index < 1000; index += 1) {
+      try {
+        await fs.access(target)
+      } catch {
+        break
+      }
+      target = join(directory, `${stem}-${index}${extension}`)
+    }
+    await fs.writeFile(target, response.body)
+    return { ok: true, path: target, size: response.body.length }
   } catch (requestError) {
     return {
       ok: false,

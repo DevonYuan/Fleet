@@ -51,6 +51,7 @@ import type {
   S3ListObjectsResult,
   S3OperationResult,
   S3PutObjectRequest,
+  S3SaveObjectResult,
   SshConnectionOptions,
   SshDiscoveryResult,
   SshExecResult,
@@ -278,6 +279,8 @@ const fleet = {
     ipcRenderer.invoke('resources:put-object', request),
   getS3Object: (request: S3GetObjectRequest): Promise<S3GetObjectResult> =>
     ipcRenderer.invoke('resources:get-object', request),
+  saveS3Object: (request: S3GetObjectRequest): Promise<S3SaveObjectResult> =>
+    ipcRenderer.invoke('resources:save-object', request),
   deleteS3Object: (request: S3DeleteObjectRequest): Promise<S3OperationResult> =>
     ipcRenderer.invoke('resources:delete-object', request),
   onSshPairProgress: (callback: (progress: SshPairProgress) => void): (() => void) => {

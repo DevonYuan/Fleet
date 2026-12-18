@@ -50,6 +50,7 @@ import type {
   S3ListObjectsResult,
   S3OperationResult,
   S3PutObjectRequest,
+  S3SaveObjectResult,
   SshConnectionOptions,
   SshDiscoveryResult,
   SshExecResult,
@@ -196,6 +197,7 @@ declare global {
       listS3Objects: (request: S3ListObjectsRequest) => Promise<S3ListObjectsResult>
       putS3Object: (request: S3PutObjectRequest) => Promise<S3OperationResult>
       getS3Object: (request: S3GetObjectRequest) => Promise<S3GetObjectResult>
+      saveS3Object: (request: S3GetObjectRequest) => Promise<S3SaveObjectResult>
       deleteS3Object: (request: S3DeleteObjectRequest) => Promise<S3OperationResult>
     }
   }

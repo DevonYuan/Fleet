@@ -73,15 +73,6 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
   return btoa(chunks.join(''))
 }
 
-function base64ToBlob(contentBase64: string, contentType: string): Blob {
-  const binary = atob(contentBase64)
-  const bytes = new Uint8Array(binary.length)
-  for (let index = 0; index < binary.length; index += 1) {
-    bytes[index] = binary.charCodeAt(index)
-  }
-  return new Blob([bytes], { type: contentType || 'application/octet-stream' })
-}
-
 export function StorageView(): React.JSX.Element {
   const api = window.fleet as Partial<typeof window.fleet> | undefined
 
@@ -699,31 +690,32 @@ export function StorageView(): React.JSX.Element {
     bucket: string,
     objectKey: string
   ): Promise<void> {
-    if (!api?.getS3Object) return
+    if (!api?.saveS3Object) {
+      setBucketMessage(resource.id, {
+        kind: 'error',
+        text: 'Restart Fleet to load S3 object downloads.'
+      })
+      return
+    }
     const busyKey = `object:${resource.id}:${bucket}`
     setBusy(busyKey, true)
     setBucketMessage(resource.id, null)
     try {
-      const result = await api.getS3Object({ resourceId: resource.id, bucket, key: objectKey })
-      if (!result.ok || !result.contentBase64) {
+      const result = await api.saveS3Object({
+        resourceId: resource.id,
+        bucket,
+        key: objectKey
+      })
+      if (!result.ok) {
         setBucketMessage(resource.id, {
           kind: 'error',
           text: result.error ?? 'Unable to download the object.'
         })
         return
       }
-      const blob = base64ToBlob(result.contentBase64, result.contentType ?? 'application/octet-stream')
-      const url = URL.createObjectURL(blob)
-      const anchor = document.createElement('a')
-      anchor.href = url
-      anchor.download = objectKey.split('/').pop() || 'object'
-      document.body.appendChild(anchor)
-      anchor.click()
-      anchor.remove()
-      setTimeout(() => URL.revokeObjectURL(url), 1000)
       setBucketMessage(resource.id, {
         kind: 'success',
-        text: `Downloaded “${objectKey}” (${formatBytes(result.size)}).`
+        text: `Saved “${objectKey}” to ${result.path ?? 'Downloads'} (${formatBytes(result.size)}).`
       })
     } catch (error) {
       setBucketMessage(resource.id, {
