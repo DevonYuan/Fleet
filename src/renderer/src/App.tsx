@@ -5,12 +5,14 @@ import { ErrorBoundary } from './components/ErrorBoundary'
 import { JetHome } from './components/JetHome'
 import { NetworksView } from './components/NetworksView'
 import { ProjectsView } from './components/ProjectsView'
+import { WorkloadsView } from './components/WorkloadsView'
 
 type Section =
   | 'home'
   | 'devices'
   | 'containers'
   | 'networks'
+  | 'workloads'
   | 'databases'
   | 'storage'
   | 'projects'
@@ -21,6 +23,7 @@ const navItems: { id: Section; label: string }[] = [
   { id: 'devices', label: 'Devices' },
   { id: 'containers', label: 'Containers' },
   { id: 'networks', label: 'Networks' },
+  { id: 'workloads', label: 'Workloads' },
   { id: 'databases', label: 'Databases' },
   { id: 'storage', label: 'Storage' },
   { id: 'projects', label: 'Projects' }
@@ -50,6 +53,12 @@ const sectionCopy: Record<Section, { title: string; description: string; icon: s
     description:
       'Connect containers across devices with encrypted Docker Swarm overlay networks and service discovery.',
     icon: '⇄'
+  },
+  workloads: {
+    title: 'Workloads',
+    description:
+      'Schedule services across devices with dependency ordering, resource reservations, health checks and reconciliation.',
+    icon: '◉'
   },
   databases: {
     title: 'Databases',
@@ -126,6 +135,8 @@ export default function App(): React.JSX.Element {
             <ContainersView />
           ) : section === 'networks' ? (
             <NetworksView />
+          ) : section === 'workloads' ? (
+            <WorkloadsView />
           ) : section === 'projects' ? (
             <ProjectsView />
           ) : (

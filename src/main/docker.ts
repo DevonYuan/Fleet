@@ -35,6 +35,7 @@ const CONTAINER_ID_PATTERN = /^[a-fA-F0-9]{12,64}$/
 const VOLUME_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/
 const NETWORK_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/
 const NETWORK_ALIAS_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/
+const LABEL_KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/
 
 const environments = new Map<string, DockerEnvironment>()
 const environmentListeners = new Set<(environment: DockerEnvironment) => void>()
@@ -117,7 +118,7 @@ function commandError(result: {
   )
 }
 
-async function execDocker(
+export async function execDocker(
   deviceId: string,
   args: string[],
   timeoutMs = 15_000
@@ -739,6 +740,73 @@ async function resolvePublishedHostPort(
   return undefined
 }
 
+function validateHealthCheck(healthcheck: ContainerConfig['healthcheck']): {
+  values?: {
+    command: string
+    intervalSeconds: number
+    timeoutSeconds: number
+    retries: number
+    startPeriodSeconds?: number
+  }
+  error?: string
+} {
+  if (!healthcheck) return { values: undefined }
+  const command = typeof healthcheck.command === 'string' ? healthcheck.command.trim() : ''
+  if (!command) return { error: 'Enter a health check command.' }
+  if (command.length > 512 || command.includes('\0')) {
+    return { error: 'The health check command is invalid.' }
+  }
+  const interval = healthcheck.intervalSeconds ?? 5
+  if (!Number.isInteger(interval) || interval < 1 || interval > 3600) {
+    return { error: 'Health check interval must be between 1 and 3600 seconds.' }
+  }
+  const timeout = healthcheck.timeoutSeconds ?? 3
+  if (!Number.isInteger(timeout) || timeout < 1 || timeout > 3600) {
+    return { error: 'Health check timeout must be between 1 and 3600 seconds.' }
+  }
+  const retries = healthcheck.retries ?? 5
+  if (!Number.isInteger(retries) || retries < 1 || retries > 100) {
+    return { error: 'Health check retries must be between 1 and 100.' }
+  }
+  const startPeriod = healthcheck.startPeriodSeconds
+  if (
+    startPeriod !== undefined &&
+    (!Number.isInteger(startPeriod) || startPeriod < 0 || startPeriod > 3600)
+  ) {
+    return { error: 'Health check start period must be between 0 and 3600 seconds.' }
+  }
+  return {
+    values: {
+      command,
+      intervalSeconds: interval,
+      timeoutSeconds: timeout,
+      retries,
+      startPeriodSeconds: startPeriod
+    }
+  }
+}
+
+function validateLabels(
+  labels: ContainerConfig['labels']
+): { entries: [string, string][]; error?: string } {
+  if (!labels) return { entries: [] }
+  if (typeof labels !== 'object' || Array.isArray(labels)) {
+    return { entries: [], error: 'Container labels are malformed.' }
+  }
+  const entries: [string, string][] = []
+  for (const [key, value] of Object.entries(labels)) {
+    if (!LABEL_KEY_PATTERN.test(key) || key.length > 128) {
+      return { entries: [], error: `Container label “${key}” is invalid.` }
+    }
+    const text = String(value)
+    if (text.length > 1024 || text.includes('\0')) {
+      return { entries: [], error: `Container label “${key}” has an unsupported value.` }
+    }
+    entries.push([key, text])
+  }
+  return { entries }
+}
+
 export async function createContainer(
   deviceId: string,
   config: ContainerConfig
@@ -785,6 +853,11 @@ export async function createContainer(
       ? config.restartPolicy
       : DEFAULT_RESTART_POLICY
 
+  const labelsResult = validateLabels(config.labels)
+  if (labelsResult.error) return { ok: false, error: labelsResult.error }
+  const healthResult = validateHealthCheck(config.healthcheck)
+  if (healthResult.error) return { ok: false, error: healthResult.error }
+
   let networkName: string | undefined
   let networkAlias: string | undefined
   if (config.network) {
@@ -808,7 +881,7 @@ export async function createContainer(
 
   const explicitPortSpecs = portsResult.specs ?? []
   let autoContainerPort: number | undefined
-  if (explicitPortSpecs.length === 0) {
+  if (explicitPortSpecs.length === 0 && config.publishExposedPort !== false) {
     autoContainerPort = await detectImageExposedTcpPort(deviceId, image)
   }
 
@@ -825,6 +898,19 @@ export async function createContainer(
 
   if (cpus !== undefined) args.push('--cpus', String(cpus))
   if (memoryMb !== undefined) args.push('--memory', `${memoryMb}m`)
+  for (const [labelKey, labelValue] of labelsResult.entries) {
+    if (labelKey === 'fleet.managed' && labelValue === 'true') continue
+    args.push('--label', `${labelKey}=${labelValue}`)
+  }
+  if (healthResult.values) {
+    args.push('--health-cmd', healthResult.values.command)
+    args.push('--health-interval', `${healthResult.values.intervalSeconds}s`)
+    args.push('--health-timeout', `${healthResult.values.timeoutSeconds}s`)
+    args.push('--health-retries', String(healthResult.values.retries))
+    if (healthResult.values.startPeriodSeconds !== undefined) {
+      args.push('--health-start-period', `${healthResult.values.startPeriodSeconds}s`)
+    }
+  }
   for (const envValue of envResult.values) args.push('-e', envValue)
   if (networkName) {
     args.push('--network', networkName)

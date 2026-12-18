@@ -1,9 +1,10 @@
 # Multipass test devices
 
-Runs Ubuntu VMs on the Mac with Multipass so Phase 1–4 can be tested locally
+Runs Ubuntu VMs on the Mac with Multipass so Phase 1–5 can be tested locally
 without second physical computers. The VMs are the "remote" Linux hosts: Fleet
 connects to them over SSH exactly as it would to real devices. Phase 4 uses two
-VMs (`fleet-ubuntu` as Swarm manager, `fleet-worker` as Swarm worker).
+VMs (`fleet-ubuntu` as Swarm manager, `fleet-worker` as Swarm worker); Phase 5
+uses the same two VMs for cross-device workload orchestration.
 
 ## Requirements
 
@@ -171,6 +172,79 @@ It initializes/joins the two VMs if needed, creates an encrypted attachable
 overlay network, runs `redis:7-alpine` containers on opposite hosts, checks DNS
 resolution and `redis-cli ping` in both directions, then removes the smoke
 containers and network (Swarm membership is left in place).
+
+## Phase 5 verification (workload orchestration)
+
+Prerequisites: both VMs (`fleet-ubuntu`, `fleet-worker`) are paired and
+connected, the Swarm cluster from Phase 4 is active, `redis:7-alpine` is present
+on both VMs, and an encrypted attachable overlay network named `fleet-demo-net`
+exists (create it in **Networks**).
+
+Steps in Fleet:
+
+1. Open **Workloads** and confirm the **Device resources** panel lists both
+   devices with CPU/memory/disk capacity, workload reservations (initially 0)
+   and container stats.
+2. Click **Load example** to fill `demo-app` with two services:
+   - `redis` — `redis:7-alpine`, CPU `0.5`, memory `128`, health check
+     `redis-cli ping`, stateful with volume `demo-redis-data:/data`, network
+     alias `redis`.
+   - `api` — `redis:7-alpine`, depends on `redis`, CPU `0.25`, memory `64`,
+     command `while true; do redis-cli -h redis ping; sleep 5; done`, network
+     alias `api`.
+   For the restart-limit test, set `api`’s restart policy to **Never** before
+   deploying.
+3. Click **Deploy workload**.
+   - `redis` is scheduled first, started and must become healthy before `api`
+     starts.
+   - Because `redis` reserves capacity on the first host, `api` should be
+     placed on the other VM (check the service rows and **Why <device>?**
+     explanation).
+   - Open **Logs** on `api` and confirm repeated `PONG` output, proving
+     cross-device service-name resolution over the overlay network.
+   - The resource panel should show reservations (`0.5` CPU/`128 MB` and
+     `0.25` CPU/`64 MB`) and container CPU/memory stats.
+4. Validation checks (the form shows the error; nothing is persisted):
+   - Two services depending on each other → dependency cycle rejected.
+   - `dependsOn` referencing a missing service → rejected.
+   - Duplicate service names → rejected.
+   - A service with required architecture `amd64` on these `aarch64` VMs →
+     rejected with per-device reasons.
+   - A service requesting `100` CPUs → rejected with per-device available
+     capacity reasons.
+   - Setting **Placement** to a specific device → service starts there and the
+     decision says “User-selected placement”.
+5. Lifecycle:
+   - Click **Stop**: containers stop in reverse dependency order (`api` before
+     `redis`).
+   - Click **Start**: `redis` starts and becomes healthy before `api` starts.
+6. Recovery:
+   - Kill `api` on `fleet-worker` (`docker kill fleet-demo-app-api`): the
+     orchestrator starts it again on the next reconcile and increments the
+     restart count. Repeat until the bound of 3 restarts within 10 minutes is
+     reached; the service becomes `failed` with a restart-limit error. Click
+     **Reconcile** to reset the budget and repair it.
+   - Remove the stateful container `fleet-demo-app-redis` on `fleet-ubuntu`
+     (`docker rm -f fleet-demo-app-redis`): the service becomes `missing` and
+     Fleet does **not** recreate or move it automatically; the named volume
+     `demo-redis-data` remains. Click **Reconcile** to recreate it on its
+     pinned host.
+   - Stop and restart `fleet-worker` with `multipass stop|start fleet-worker`:
+     the UI shows `api` offline while the VM is down, then Fleet reconnects,
+     reconciles, starts `api` again and `PONG` resumes.
+   - Restart Fleet: `workloads.json` persists the spec, assignments and state,
+     and services remain tracked/recovered after restart.
+7. Click **Remove**: containers are removed in reverse dependency order while
+   the named volume `demo-redis-data` is kept.
+
+Useful inspection commands:
+
+```bash
+mssh() { ssh -i ~/.ssh/fleet_multipass_ed25519 -o BatchMode=yes \
+  -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null fleet@"$1" "$2"; }
+mssh 192.168.252.2 'docker ps -a --format "{{.Names}} {{.Status}}"; docker volume ls'
+mssh 192.168.252.3 'docker ps -a --format "{{.Names}} {{.Status}}"; docker logs --tail 5 fleet-demo-app-api'
+```
 
 ## Teardown
 

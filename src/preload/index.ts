@@ -55,7 +55,13 @@ import type {
   SwarmNodeRemoveRequest,
   SwarmNodeRemoveResult,
   TunnelCloseResult,
-  TunnelOpenResult
+  TunnelOpenResult,
+  WorkloadActionRequest,
+  WorkloadCreateRequest,
+  WorkloadCreateResult,
+  WorkloadOperationResult,
+  WorkloadUpdatedEvent,
+  WorkloadsOverviewResult
 } from '../shared/types'
 
 const fleet = {
@@ -217,6 +223,21 @@ const fleet = {
     request: OverlayNetworkRemoveRequest
   ): Promise<OverlayNetworkRemoveResult> =>
     ipcRenderer.invoke('swarm:remove-network', request),
+  getWorkloadsOverview: (): Promise<WorkloadsOverviewResult> =>
+    ipcRenderer.invoke('workloads:overview'),
+  createWorkload: (request: WorkloadCreateRequest): Promise<WorkloadCreateResult> =>
+    ipcRenderer.invoke('workloads:create', request),
+  workloadAction: (request: WorkloadActionRequest): Promise<WorkloadOperationResult> =>
+    ipcRenderer.invoke('workloads:action', request),
+  onWorkloadUpdated: (
+    callback: (event: WorkloadUpdatedEvent) => void
+  ): (() => void) => {
+    const listener = (_event: IpcRendererEvent, event: WorkloadUpdatedEvent): void => {
+      callback(event)
+    }
+    ipcRenderer.on('workloads:updated', listener)
+    return () => ipcRenderer.removeListener('workloads:updated', listener)
+  },
   onSshPairProgress: (callback: (progress: SshPairProgress) => void): (() => void) => {
     const listener = (_event: IpcRendererEvent, progress: SshPairProgress): void => {
       callback(progress)

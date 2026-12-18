@@ -54,7 +54,13 @@ import type {
   SwarmNodeRemoveRequest,
   SwarmNodeRemoveResult,
   TunnelCloseResult,
-  TunnelOpenResult
+  TunnelOpenResult,
+  WorkloadActionRequest,
+  WorkloadCreateRequest,
+  WorkloadCreateResult,
+  WorkloadOperationResult,
+  WorkloadUpdatedEvent,
+  WorkloadsOverviewResult
 } from '../shared/types'
 
 declare global {
@@ -155,6 +161,12 @@ declare global {
       removeOverlayNetwork: (
         request: OverlayNetworkRemoveRequest
       ) => Promise<OverlayNetworkRemoveResult>
+      getWorkloadsOverview: () => Promise<WorkloadsOverviewResult>
+      createWorkload: (request: WorkloadCreateRequest) => Promise<WorkloadCreateResult>
+      workloadAction: (request: WorkloadActionRequest) => Promise<WorkloadOperationResult>
+      onWorkloadUpdated: (
+        callback: (event: WorkloadUpdatedEvent) => void
+      ) => () => void
     }
   }
 }

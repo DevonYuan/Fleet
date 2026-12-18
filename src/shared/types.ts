@@ -216,6 +216,14 @@ export interface ContainerNetworkAttachment {
   alias?: string
 }
 
+export interface ContainerHealthCheck {
+  command: string
+  intervalSeconds?: number
+  timeoutSeconds?: number
+  retries?: number
+  startPeriodSeconds?: number
+}
+
 export interface ContainerConfig {
   image: string
   name: string
@@ -227,6 +235,9 @@ export interface ContainerConfig {
   restartPolicy?: ContainerRestartPolicy
   command?: string[]
   network?: ContainerNetworkAttachment
+  labels?: Record<string, string>
+  healthcheck?: ContainerHealthCheck
+  publishExposedPort?: boolean
 }
 
 export interface ContainerInfo {
@@ -555,4 +566,173 @@ export interface OverlayNetworkRemoveRequest {
 export interface OverlayNetworkRemoveResult {
   ok: boolean
   error?: string
+}
+
+export type WorkloadDesiredState = 'running' | 'stopped'
+export type WorkloadAction = 'start' | 'stop' | 'reconcile' | 'remove'
+
+export interface WorkloadServiceSpec {
+  name: string
+  image: string
+  cpus?: number
+  memoryMb?: number
+  env?: ContainerEnvVar[]
+  ports?: ContainerPortMapping[]
+  volumes?: ContainerVolume[]
+  command?: string[]
+  restartPolicy?: ContainerRestartPolicy
+  dependsOn?: string[]
+  healthcheck?: ContainerHealthCheck
+  network?: ContainerNetworkAttachment
+  stateful?: boolean
+  placementDeviceId?: string
+  requiredArch?: string
+}
+
+export interface WorkloadSpec {
+  name: string
+  services: WorkloadServiceSpec[]
+}
+
+export interface WorkloadSchedulingCandidate {
+  deviceId: string
+  deviceName: string
+  eligible: boolean
+  reason: string
+  rankScore?: number
+  cores?: number
+  totalMemoryMb?: number
+  freeDiskGb?: number
+  availableCpus?: number
+  availableMemoryMb?: number
+  reservedCpus?: number
+  reservedMemoryMb?: number
+  arch?: string
+}
+
+export interface WorkloadSchedulingDecision {
+  deviceId?: string
+  deviceName?: string
+  reason: string
+  candidates: WorkloadSchedulingCandidate[]
+  decidedAt: string
+}
+
+export interface WorkloadServiceState {
+  deviceId?: string
+  deviceName?: string
+  containerName: string
+  containerId?: string
+  state: string
+  health?: string
+  status?: string
+  stateful?: boolean
+  pinned?: boolean
+  restartCount?: number
+  lastRestartAt?: string
+  lastError?: string
+  decision?: WorkloadSchedulingDecision
+  updatedAt?: string
+}
+
+export interface Workload {
+  id: string
+  name: string
+  slug: string
+  createdAt: string
+  updatedAt: string
+  desiredState: WorkloadDesiredState
+  spec: WorkloadSpec
+  order: string[]
+  services: Record<string, WorkloadServiceState>
+  lastReconciledAt?: string
+  lastError?: string
+}
+
+export interface WorkloadServiceView extends WorkloadServiceState {
+  name: string
+  image: string
+  dependsOn: string[]
+  stateful: boolean
+  network?: string
+  networkAlias?: string
+}
+
+export interface WorkloadView extends Omit<Workload, 'services'> {
+  services: WorkloadServiceView[]
+}
+
+export interface WorkloadContainerStat {
+  name: string
+  cpuPercent?: number
+  memoryUsage?: string
+  memoryPercent?: number
+  pids?: string
+}
+
+export interface WorkloadResourceSummary {
+  deviceId: string
+  name: string
+  address: string
+  connected: boolean
+  connectionState: string
+  os?: string
+  platform?: string
+  arch?: string
+  architecture?: string
+  cores?: number
+  totalMemoryMb?: number
+  freeMemoryMb?: number
+  freeDiskGb?: number
+  totalDiskGb?: number
+  dockerAvailable: boolean
+  dockerState: DockerState
+  reservedCpus: number
+  reservedMemoryMb: number
+  availableCpus?: number
+  availableMemoryMb?: number
+  runningContainers: number
+  containers: WorkloadContainerStat[]
+}
+
+export interface WorkloadsOverview {
+  workloads: WorkloadView[]
+  resources: WorkloadResourceSummary[]
+  reconciledAt: string
+}
+
+export interface WorkloadCreateRequest {
+  spec: WorkloadSpec
+}
+
+export interface WorkloadCreateResult {
+  ok: boolean
+  workload?: WorkloadView
+  output?: string
+  error?: string
+}
+
+export interface WorkloadActionRequest {
+  workloadId: string
+  action: WorkloadAction
+  confirmed?: boolean
+}
+
+export interface WorkloadOperationResult {
+  ok: boolean
+  workload?: WorkloadView
+  removedId?: string
+  output?: string
+  error?: string
+}
+
+export interface WorkloadsOverviewResult {
+  ok: boolean
+  overview?: WorkloadsOverview
+  error?: string
+}
+
+export interface WorkloadUpdatedEvent {
+  workload: WorkloadView | null
+  workloadId: string
 }

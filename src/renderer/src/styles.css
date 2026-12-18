@@ -63,6 +63,7 @@ button {
   right: 0;
   height: var(--drag-bar-height);
   border-bottom: 1px solid var(--line);
+  background: var(--bg);
   -webkit-app-region: drag;
   z-index: 20;
 }

@@ -1,6 +1,6 @@
 import { app, BrowserWindow, ipcMain, shell, type WebContents } from 'electron'
 import { join } from 'node:path'
-import type { AppInfo, ComposeProject, ComposeProjectDeployRequest, ContainerActionRequest, ContainerConfig, ContainerInspectResult, ContainerListResult, ContainerLogsResult, ContainerPortPublishRequest, ContainerPortPublishResult, ContainerStats, DeviceConnectionStatus, DeviceExecRequest, DeviceSnapshot, DockerEnvironment, DockerOperationResult, ImageTransferResult, LocalDeviceInfo, LocalDockerImageListResult, LocalTunnelInfo, OverlayNetworkCreateRequest, OverlayNetworkCreateResult, OverlayNetworkListResult, OverlayNetworkRemoveRequest, OverlayNetworkRemoveResult, PairedDevice, PairedDeviceRemovalResult, ProjectActionRequest, ProjectDeployResult, ProjectLogsResult, ProjectOperationResult, ProjectStatusResult, SshConnectionOptions, SshDiscoveryResult, SshExecResult, SshPairProgress, SshPairRequest, SshPairResult, SshServerStatus, SshServerToggleResult, SshStatus, SshTestResult, SwarmInfo, SwarmInitRequest, SwarmInitResult, SwarmJoinRequest, SwarmJoinResult, SwarmJoinRole, SwarmJoinTokenResult, SwarmLeaveRequest, SwarmLeaveResult, SwarmNodeRemoveRequest, SwarmNodeRemoveResult, TunnelCloseResult, TunnelOpenResult } from '../shared/types'
+import type { AppInfo, ComposeProject, ComposeProjectDeployRequest, ContainerActionRequest, ContainerConfig, ContainerInspectResult, ContainerListResult, ContainerLogsResult, ContainerPortPublishRequest, ContainerPortPublishResult, ContainerStats, DeviceConnectionStatus, DeviceExecRequest, DeviceSnapshot, DockerEnvironment, DockerOperationResult, ImageTransferResult, LocalDeviceInfo, LocalDockerImageListResult, LocalTunnelInfo, OverlayNetworkCreateRequest, OverlayNetworkCreateResult, OverlayNetworkListResult, OverlayNetworkRemoveRequest, OverlayNetworkRemoveResult, PairedDevice, PairedDeviceRemovalResult, ProjectActionRequest, ProjectDeployResult, ProjectLogsResult, ProjectOperationResult, ProjectStatusResult, SshConnectionOptions, SshDiscoveryResult, SshExecResult, SshPairProgress, SshPairRequest, SshPairResult, SshServerStatus, SshServerToggleResult, SshStatus, SshTestResult, SwarmInfo, SwarmInitRequest, SwarmInitResult, SwarmJoinRequest, SwarmJoinResult, SwarmJoinRole, SwarmJoinTokenResult, SwarmLeaveRequest, SwarmLeaveResult, SwarmNodeRemoveRequest, SwarmNodeRemoveResult, TunnelCloseResult, TunnelOpenResult, WorkloadActionRequest, WorkloadCreateRequest, WorkloadCreateResult, WorkloadOperationResult, WorkloadUpdatedEvent, WorkloadsOverviewResult } from '../shared/types'
 import { getLocalDeviceInfo } from './local-device'
 import { pairSshDevice, resolveSshHost } from './device-discovery'
 import {
@@ -39,6 +39,14 @@ import {
   listComposeProjects,
   removeComposeProject
 } from './projects'
+import {
+  createWorkload,
+  getWorkloadsOverview,
+  onWorkloadChange,
+  performWorkloadAction,
+  reconcileAllWorkloads,
+  startWorkloadReconciler
+} from './orchestrator'
 import { execOverSsh, getSshStatus, testSshConnection } from './ssh'
 import { revokeSshConnections } from './ssh-connections'
 import { getSshServerStatus, setSshServerEnabled, watchSshServerStatus } from './ssh-server'
@@ -293,6 +301,20 @@ function registerIpcHandlers(): void {
       removeOverlayNetwork(request)
   )
   ipcMain.handle(
+    'workloads:overview',
+    (): Promise<WorkloadsOverviewResult> => getWorkloadsOverview()
+  )
+  ipcMain.handle(
+    'workloads:create',
+    (_event, request: WorkloadCreateRequest): Promise<WorkloadCreateResult> =>
+      createWorkload(request)
+  )
+  ipcMain.handle(
+    'workloads:action',
+    (_event, request: WorkloadActionRequest): Promise<WorkloadOperationResult> =>
+      performWorkloadAction(request)
+  )
+  ipcMain.handle(
     'tunnels:open',
     (
       _event,
@@ -346,6 +368,7 @@ function registerIpcHandlers(): void {
 
 let stopSshWatch: (() => void) | null = null
 let stopDeviceListeners: (() => void) | null = null
+let stopWorkloadReconciler: (() => void) | null = null
 
 app.whenReady().then(() => {
   registerIpcHandlers()
@@ -359,10 +382,13 @@ app.whenReady().then(() => {
     broadcast('devices:status-changed', status)
     if (status.state === 'connected') {
       void checkDockerEnvironment(status.deviceId, true)
+        .then(() => reconcileAllWorkloads())
+        .catch(() => undefined)
     } else {
       closeDeviceTunnels(status.deviceId)
       if (status.state !== 'connecting') {
         markDockerOffline(status.deviceId)
+        void reconcileAllWorkloads()
       }
     }
   })
@@ -372,11 +398,17 @@ app.whenReady().then(() => {
   const stopDockerListener = onDockerEnvironmentChange((environment) => {
     broadcast('docker:environment-changed', environment)
   })
+  const stopWorkloadListener = onWorkloadChange((event: WorkloadUpdatedEvent) => {
+    broadcast('workloads:updated', event)
+  })
   stopDeviceListeners = () => {
     stopStatusListener()
     stopUpdatedListener()
     stopDockerListener()
+    stopWorkloadListener()
   }
+
+  stopWorkloadReconciler = startWorkloadReconciler()
 
   // Reconnect to previously paired devices without requiring manual pairing.
   void startDeviceConnections()
@@ -389,6 +421,8 @@ app.whenReady().then(() => {
 })
 
 app.on('before-quit', () => {
+  stopWorkloadReconciler?.()
+  stopWorkloadReconciler = null
   stopSshWatch?.()
   stopSshWatch = null
   stopDeviceListeners?.()
