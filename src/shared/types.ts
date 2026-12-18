@@ -736,3 +736,186 @@ export interface WorkloadUpdatedEvent {
   workload: WorkloadView | null
   workloadId: string
 }
+
+export type ManagedResourceKind = 'postgres' | 's3'
+export type ManagedResourceAction = 'start' | 'stop' | 'restart' | 'recreate' | 'remove'
+
+export interface PostgresResourceInfo {
+  username: string
+  database: string
+  password: string
+  localPort?: number
+  connectionString?: string
+  aliasConnectionString?: string
+}
+
+export interface S3ResourceInfo {
+  region: string
+  accessKey: string
+  secretKey: string
+  apiEndpoint?: string
+  apiPort?: number
+  consoleUrl?: string
+  consolePort?: number
+  remoteApiPort?: number
+  remoteConsolePort?: number
+}
+
+export interface ManagedResourceView {
+  id: string
+  name: string
+  slug: string
+  kind: ManagedResourceKind
+  deviceId: string
+  deviceName: string
+  containerName: string
+  volumeName: string
+  image: string
+  state: string
+  health?: string
+  status?: string
+  lastError?: string
+  networkName?: string
+  networkAlias?: string
+  hostPort?: number
+  createdAt: string
+  updatedAt: string
+  postgres?: PostgresResourceInfo
+  s3?: S3ResourceInfo
+}
+
+export interface ResourceCreateDatabaseRequest {
+  name: string
+  deviceId: string
+  networkName?: string
+  networkAlias?: string
+  cpus?: number
+  memoryMb?: number
+}
+
+export interface ResourceCreateStorageRequest {
+  name: string
+  deviceId: string
+  networkName?: string
+  networkAlias?: string
+  cpus?: number
+  memoryMb?: number
+}
+
+export interface ResourceCreateResult {
+  ok: boolean
+  resource?: ManagedResourceView
+  output?: string
+  error?: string
+}
+
+export interface ResourcesOverviewResult {
+  ok: boolean
+  resources: ManagedResourceView[]
+  error?: string
+}
+
+export interface ResourceActionRequest {
+  resourceId: string
+  action: ManagedResourceAction
+  confirmed?: boolean
+  confirmName?: string
+}
+
+export interface ResourceOperationResult {
+  ok: boolean
+  resource?: ManagedResourceView
+  removedId?: string
+  output?: string
+  error?: string
+}
+
+export interface PostgresSqlRequest {
+  resourceId: string
+  sql: string
+}
+
+export interface PostgresSqlResult {
+  ok: boolean
+  output?: string
+  error?: string
+}
+
+export interface S3BucketInfo {
+  name: string
+  createdAt?: string
+}
+
+export interface S3ObjectInfo {
+  key: string
+  size?: number
+  lastModified?: string
+}
+
+export interface S3ListBucketsResult {
+  ok: boolean
+  buckets: S3BucketInfo[]
+  error?: string
+}
+
+export interface S3ListObjectsResult {
+  ok: boolean
+  objects: S3ObjectInfo[]
+  error?: string
+}
+
+export interface S3CreateBucketRequest {
+  resourceId: string
+  name: string
+}
+
+export interface S3BucketRequest {
+  resourceId: string
+  bucket: string
+}
+
+export interface S3DeleteBucketRequest {
+  resourceId: string
+  bucket: string
+  confirmed?: boolean
+  confirmName?: string
+}
+
+export interface S3ListObjectsRequest {
+  resourceId: string
+  bucket: string
+}
+
+export interface S3PutObjectRequest {
+  resourceId: string
+  bucket: string
+  key: string
+  contentBase64: string
+  contentType?: string
+}
+
+export interface S3GetObjectRequest {
+  resourceId: string
+  bucket: string
+  key: string
+}
+
+export interface S3GetObjectResult {
+  ok: boolean
+  contentBase64?: string
+  contentType?: string
+  size?: number
+  error?: string
+}
+
+export interface S3DeleteObjectRequest {
+  resourceId: string
+  bucket: string
+  key: string
+  confirmed?: boolean
+}
+
+export interface S3OperationResult {
+  ok: boolean
+  error?: string
+}

@@ -27,11 +27,29 @@ import type {
   OverlayNetworkRemoveResult,
   PairedDevice,
   PairedDeviceRemovalResult,
+  PostgresSqlRequest,
+  PostgresSqlResult,
   ProjectActionRequest,
   ProjectDeployResult,
   ProjectLogsResult,
   ProjectOperationResult,
   ProjectStatusResult,
+  ResourceActionRequest,
+  ResourceCreateDatabaseRequest,
+  ResourceCreateResult,
+  ResourceCreateStorageRequest,
+  ResourceOperationResult,
+  ResourcesOverviewResult,
+  S3CreateBucketRequest,
+  S3DeleteBucketRequest,
+  S3DeleteObjectRequest,
+  S3GetObjectRequest,
+  S3GetObjectResult,
+  S3ListBucketsResult,
+  S3ListObjectsRequest,
+  S3ListObjectsResult,
+  S3OperationResult,
+  S3PutObjectRequest,
   SshConnectionOptions,
   SshDiscoveryResult,
   SshExecResult,
@@ -167,6 +185,18 @@ declare global {
       onWorkloadUpdated: (
         callback: (event: WorkloadUpdatedEvent) => void
       ) => () => void
+      getResourcesOverview: () => Promise<ResourcesOverviewResult>
+      createDatabase: (request: ResourceCreateDatabaseRequest) => Promise<ResourceCreateResult>
+      createStorage: (request: ResourceCreateStorageRequest) => Promise<ResourceCreateResult>
+      resourceAction: (request: ResourceActionRequest) => Promise<ResourceOperationResult>
+      runDatabaseSql: (request: PostgresSqlRequest) => Promise<PostgresSqlResult>
+      listS3Buckets: (resourceId: string) => Promise<S3ListBucketsResult>
+      createS3Bucket: (request: S3CreateBucketRequest) => Promise<S3OperationResult>
+      deleteS3Bucket: (request: S3DeleteBucketRequest) => Promise<S3OperationResult>
+      listS3Objects: (request: S3ListObjectsRequest) => Promise<S3ListObjectsResult>
+      putS3Object: (request: S3PutObjectRequest) => Promise<S3OperationResult>
+      getS3Object: (request: S3GetObjectRequest) => Promise<S3GetObjectResult>
+      deleteS3Object: (request: S3DeleteObjectRequest) => Promise<S3OperationResult>
     }
   }
 }

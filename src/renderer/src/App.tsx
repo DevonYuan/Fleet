@@ -1,10 +1,12 @@
 import { useState } from 'react'
 import { ContainersView } from './components/ContainersView'
+import { DatabasesView } from './components/DatabasesView'
 import { DevicesView } from './components/DevicesView'
 import { ErrorBoundary } from './components/ErrorBoundary'
 import { JetHome } from './components/JetHome'
 import { NetworksView } from './components/NetworksView'
 import { ProjectsView } from './components/ProjectsView'
+import { StorageView } from './components/StorageView'
 import { WorkloadsView } from './components/WorkloadsView'
 
 type Section =
@@ -137,6 +139,10 @@ export default function App(): React.JSX.Element {
             <NetworksView />
           ) : section === 'workloads' ? (
             <WorkloadsView />
+          ) : section === 'databases' ? (
+            <DatabasesView />
+          ) : section === 'storage' ? (
+            <StorageView />
           ) : section === 'projects' ? (
             <ProjectsView />
           ) : (

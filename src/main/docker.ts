@@ -379,12 +379,19 @@ function normalizeHostIp(hostIp: string | undefined): { value: string; error?: s
 }
 
 function validatePorts(ports: ContainerPortMapping[] | undefined):
-  | { specs: string[]; error?: undefined }
-  | { specs?: undefined; error: string } {
+  | {
+      specs: string[]
+      ephemeral: { containerPort: number; protocol: 'tcp' | 'udp' }[]
+      error?: undefined
+    }
+  | { specs?: undefined; ephemeral?: undefined; error: string } {
   const specs: string[] = []
+  const ephemeral: { containerPort: number; protocol: 'tcp' | 'udp' }[] = []
   for (const mapping of ports ?? []) {
-    if (!Number.isInteger(mapping.hostPort) || mapping.hostPort < 1 || mapping.hostPort > 65535) {
-      return { error: `Host port ${String(mapping.hostPort)} must be between 1 and 65535.` }
+    if (!Number.isInteger(mapping.hostPort) || mapping.hostPort < 0 || mapping.hostPort > 65535) {
+      return {
+        error: `Host port ${String(mapping.hostPort)} must be between 0 (automatic) and 65535.`
+      }
     }
     if (
       !Number.isInteger(mapping.containerPort) ||
@@ -398,11 +405,14 @@ function validatePorts(ports: ContainerPortMapping[] | undefined):
     const protocol = mapping.protocol === 'udp' ? 'udp' : 'tcp'
     const host = normalizeHostIp(mapping.hostIp)
     if (host.error) return { error: host.error }
-    specs.push(
-      `${host.value}:${mapping.hostPort}:${mapping.containerPort}/${protocol}`
-    )
+    if (mapping.hostPort === 0) {
+      ephemeral.push({ containerPort: mapping.containerPort, protocol })
+      specs.push(`${host.value}::${mapping.containerPort}/${protocol}`)
+    } else {
+      specs.push(`${host.value}:${mapping.hostPort}:${mapping.containerPort}/${protocol}`)
+    }
   }
-  return { specs }
+  return { specs, ephemeral }
 }
 
 function validateVolumes(volumes: ContainerVolume[] | undefined):
@@ -880,6 +890,7 @@ export async function createContainer(
   }
 
   const explicitPortSpecs = portsResult.specs ?? []
+  const ephemeralPorts = portsResult.ephemeral ?? []
   let autoContainerPort: number | undefined
   if (explicitPortSpecs.length === 0 && config.publishExposedPort !== false) {
     autoContainerPort = await detectImageExposedTcpPort(deviceId, image)
@@ -945,14 +956,16 @@ export async function createContainer(
       .pop() ?? undefined
 
   let portMapping: ContainerPortMapping | undefined
-  if (autoContainerPort !== undefined && containerId) {
-    const resolved = await resolvePublishedHostPort(deviceId, containerId, autoContainerPort)
+  const firstEphemeral = ephemeralPorts[0]
+  const resolveTarget = autoContainerPort ?? firstEphemeral?.containerPort
+  if (resolveTarget !== undefined && containerId) {
+    const resolved = await resolvePublishedHostPort(deviceId, containerId, resolveTarget)
     if (resolved !== undefined) {
       portMapping = {
         hostIp: '127.0.0.1',
         hostPort: resolved,
-        containerPort: autoContainerPort,
-        protocol: 'tcp'
+        containerPort: resolveTarget,
+        protocol: firstEphemeral?.protocol ?? 'tcp'
       }
     }
   }

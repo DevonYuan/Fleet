@@ -1,6 +1,6 @@
 import { app, BrowserWindow, ipcMain, shell, type WebContents } from 'electron'
 import { join } from 'node:path'
-import type { AppInfo, ComposeProject, ComposeProjectDeployRequest, ContainerActionRequest, ContainerConfig, ContainerInspectResult, ContainerListResult, ContainerLogsResult, ContainerPortPublishRequest, ContainerPortPublishResult, ContainerStats, DeviceConnectionStatus, DeviceExecRequest, DeviceSnapshot, DockerEnvironment, DockerOperationResult, ImageTransferResult, LocalDeviceInfo, LocalDockerImageListResult, LocalTunnelInfo, OverlayNetworkCreateRequest, OverlayNetworkCreateResult, OverlayNetworkListResult, OverlayNetworkRemoveRequest, OverlayNetworkRemoveResult, PairedDevice, PairedDeviceRemovalResult, ProjectActionRequest, ProjectDeployResult, ProjectLogsResult, ProjectOperationResult, ProjectStatusResult, SshConnectionOptions, SshDiscoveryResult, SshExecResult, SshPairProgress, SshPairRequest, SshPairResult, SshServerStatus, SshServerToggleResult, SshStatus, SshTestResult, SwarmInfo, SwarmInitRequest, SwarmInitResult, SwarmJoinRequest, SwarmJoinResult, SwarmJoinRole, SwarmJoinTokenResult, SwarmLeaveRequest, SwarmLeaveResult, SwarmNodeRemoveRequest, SwarmNodeRemoveResult, TunnelCloseResult, TunnelOpenResult, WorkloadActionRequest, WorkloadCreateRequest, WorkloadCreateResult, WorkloadOperationResult, WorkloadUpdatedEvent, WorkloadsOverviewResult } from '../shared/types'
+import type { AppInfo, ComposeProject, ComposeProjectDeployRequest, ContainerActionRequest, ContainerConfig, ContainerInspectResult, ContainerListResult, ContainerLogsResult, ContainerPortPublishRequest, ContainerPortPublishResult, ContainerStats, DeviceConnectionStatus, DeviceExecRequest, DeviceSnapshot, DockerEnvironment, DockerOperationResult, ImageTransferResult, LocalDeviceInfo, LocalDockerImageListResult, LocalTunnelInfo, OverlayNetworkCreateRequest, OverlayNetworkCreateResult, OverlayNetworkListResult, OverlayNetworkRemoveRequest, OverlayNetworkRemoveResult, PairedDevice, PairedDeviceRemovalResult, PostgresSqlRequest, PostgresSqlResult, ProjectActionRequest, ProjectDeployResult, ProjectLogsResult, ProjectOperationResult, ProjectStatusResult, ResourceActionRequest, ResourceCreateDatabaseRequest, ResourceCreateResult, ResourceCreateStorageRequest, ResourceOperationResult, ResourcesOverviewResult, S3CreateBucketRequest, S3DeleteBucketRequest, S3DeleteObjectRequest, S3GetObjectRequest, S3GetObjectResult, S3ListBucketsResult, S3ListObjectsRequest, S3ListObjectsResult, S3OperationResult, S3PutObjectRequest, SshConnectionOptions, SshDiscoveryResult, SshExecResult, SshPairProgress, SshPairRequest, SshPairResult, SshServerStatus, SshServerToggleResult, SshStatus, SshTestResult, SwarmInfo, SwarmInitRequest, SwarmInitResult, SwarmJoinRequest, SwarmJoinResult, SwarmJoinRole, SwarmJoinTokenResult, SwarmLeaveRequest, SwarmLeaveResult, SwarmNodeRemoveRequest, SwarmNodeRemoveResult, TunnelCloseResult, TunnelOpenResult, WorkloadActionRequest, WorkloadCreateRequest, WorkloadCreateResult, WorkloadOperationResult, WorkloadUpdatedEvent, WorkloadsOverviewResult } from '../shared/types'
 import { getLocalDeviceInfo } from './local-device'
 import { pairSshDevice, resolveSshHost } from './device-discovery'
 import {
@@ -47,6 +47,20 @@ import {
   reconcileAllWorkloads,
   startWorkloadReconciler
 } from './orchestrator'
+import {
+  createDatabaseResource,
+  createS3Bucket,
+  createStorageResource,
+  deleteS3Bucket,
+  deleteS3Object,
+  getResourcesOverview,
+  getS3Object,
+  listS3Buckets,
+  listS3Objects,
+  performResourceAction,
+  putS3Object,
+  runPostgresSql
+} from './resources'
 import { execOverSsh, getSshStatus, testSshConnection } from './ssh'
 import { revokeSshConnections } from './ssh-connections'
 import { getSshServerStatus, setSshServerEnabled, watchSshServerStatus } from './ssh-server'
@@ -313,6 +327,59 @@ function registerIpcHandlers(): void {
     'workloads:action',
     (_event, request: WorkloadActionRequest): Promise<WorkloadOperationResult> =>
       performWorkloadAction(request)
+  )
+  ipcMain.handle(
+    'resources:overview',
+    (): Promise<ResourcesOverviewResult> => getResourcesOverview()
+  )
+  ipcMain.handle(
+    'resources:create-database',
+    (_event, request: ResourceCreateDatabaseRequest): Promise<ResourceCreateResult> =>
+      createDatabaseResource(request)
+  )
+  ipcMain.handle(
+    'resources:create-storage',
+    (_event, request: ResourceCreateStorageRequest): Promise<ResourceCreateResult> =>
+      createStorageResource(request)
+  )
+  ipcMain.handle(
+    'resources:action',
+    (_event, request: ResourceActionRequest): Promise<ResourceOperationResult> =>
+      performResourceAction(request)
+  )
+  ipcMain.handle(
+    'resources:sql',
+    (_event, request: PostgresSqlRequest): Promise<PostgresSqlResult> => runPostgresSql(request)
+  )
+  ipcMain.handle(
+    'resources:list-buckets',
+    (_event, resourceId: string): Promise<S3ListBucketsResult> => listS3Buckets(resourceId)
+  )
+  ipcMain.handle(
+    'resources:create-bucket',
+    (_event, request: S3CreateBucketRequest): Promise<S3OperationResult> => createS3Bucket(request)
+  )
+  ipcMain.handle(
+    'resources:delete-bucket',
+    (_event, request: S3DeleteBucketRequest): Promise<S3OperationResult> => deleteS3Bucket(request)
+  )
+  ipcMain.handle(
+    'resources:list-objects',
+    (_event, request: S3ListObjectsRequest): Promise<S3ListObjectsResult> =>
+      listS3Objects(request)
+  )
+  ipcMain.handle(
+    'resources:put-object',
+    (_event, request: S3PutObjectRequest): Promise<S3OperationResult> => putS3Object(request)
+  )
+  ipcMain.handle(
+    'resources:get-object',
+    (_event, request: S3GetObjectRequest): Promise<S3GetObjectResult> => getS3Object(request)
+  )
+  ipcMain.handle(
+    'resources:delete-object',
+    (_event, request: S3DeleteObjectRequest): Promise<S3OperationResult> =>
+      deleteS3Object(request)
   )
   ipcMain.handle(
     'tunnels:open',

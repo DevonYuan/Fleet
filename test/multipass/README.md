@@ -1,10 +1,10 @@
 # Multipass test devices
 
-Runs Ubuntu VMs on the Mac with Multipass so Phase 1–5 can be tested locally
+Runs Ubuntu VMs on the Mac with Multipass so Phase 1–6 can be tested locally
 without second physical computers. The VMs are the "remote" Linux hosts: Fleet
 connects to them over SSH exactly as it would to real devices. Phase 4 uses two
-VMs (`fleet-ubuntu` as Swarm manager, `fleet-worker` as Swarm worker); Phase 5
-uses the same two VMs for cross-device workload orchestration.
+VMs (`fleet-ubuntu` as Swarm manager, `fleet-worker` as Swarm worker); Phases 5
+and 6 use the same two VMs for cross-device workloads and managed resources.
 
 ## Requirements
 
@@ -245,6 +245,78 @@ mssh() { ssh -i ~/.ssh/fleet_multipass_ed25519 -o BatchMode=yes \
 mssh 192.168.252.2 'docker ps -a --format "{{.Names}} {{.Status}}"; docker volume ls'
 mssh 192.168.252.3 'docker ps -a --format "{{.Names}} {{.Status}}"; docker logs --tail 5 fleet-demo-app-api'
 ```
+
+## Phase 6 verification (managed databases and object storage)
+
+Prerequisites: both VMs are paired/connected; the Swarm cluster is active; an
+encrypted overlay network such as `fleet-res-net` exists (create it in
+**Networks**). Pull or allow Docker to pull `postgres:16-alpine` and
+`bitnamilegacy/minio:latest` on the target device. On these VMs the images can
+be pre-pulled with:
+
+```bash
+ssh -i ~/.ssh/fleet_multipass_ed25519 fleet@192.168.252.2 \
+  'docker pull postgres:16-alpine; docker pull bitnamilegacy/minio:latest'
+```
+
+(The official `minio/minio` Docker Hub image is no longer available, so Fleet
+uses the Bitnami legacy MinIO image.)
+
+Steps in Fleet:
+
+1. Open **Databases**:
+   - Enter a name such as `app-db`, select `fleet-ubuntu`, choose
+     `fleet-res-net` with alias `db`, optionally set CPU/memory limits, and
+     click **Create PostgreSQL database**.
+   - Wait for the card to show `running (healthy)`. Confirm it displays the
+     generated username (`fleet`), database name, password, a local connection
+     string (`postgresql://…@127.0.0.1:<tunnel>/…`) and an overlay connection
+     string (`…@db:5432/…`).
+   - Click **SQL console**, run `SELECT 1;`, then create a table and insert a
+     row:
+     ```sql
+     CREATE TABLE items (id serial primary key, name text);
+     INSERT INTO items (name) VALUES ('alpha');
+     ```
+   - Test **Stop**/**Start**, then click **Recreate** and confirm the dialog.
+     After it is healthy again, `SELECT name FROM items;` must still return
+     `alpha`.
+2. Open **Storage**:
+   - Enter a name such as `app-storage`, select `fleet-ubuntu`, choose
+     `fleet-res-net` with alias `s3`, and click **Create MinIO object storage**.
+   - Wait for `running (healthy)`. Confirm the card shows the region
+     (`us-east-1`), access/secret keys, S3 API endpoint
+     (`http://localhost:<tunnel>`), console URL and CLI example.
+   - Click **Buckets & objects**, create a bucket such as `test-bucket`, open
+     it, choose a file and upload it under a key such as `docs/hello.txt`.
+   - Confirm the object appears, use **Download** to verify it, then click
+     **Recreate** and confirm.
+   - Reopen/reload the bucket: the object must still exist with the same
+     content (also verifiable through the S3 API client from the UI).
+3. Connect an application container to both resources over the overlay
+   aliases from `fleet-ubuntu`:
+
+```bash
+# Database (password from the Databases card)
+docker run --rm --network fleet-res-net -e PGPASSWORD=<password> \
+  postgres:16-alpine psql -h db -U fleet -d <database> -c 'SELECT name FROM items;'
+
+# Object storage (keys from the Storage card)
+docker run --rm --network fleet-res-net --entrypoint sh bitnamilegacy/minio:latest -c \
+  'mc alias set app http://s3:9000 <accessKey> <secretKey> >/dev/null && mc ls app/test-bucket'
+```
+
+The SQL query should return `alpha`, and `mc` should list `test-bucket`.
+4. Deletion authorization and cleanup:
+   - Try deleting a non-empty bucket: the operation fails with
+     `BucketNotEmpty`.
+   - Delete the object (**Delete object**, confirm), then delete the bucket:
+     first type a wrong bucket name in the inline confirmation and confirm it is
+     rejected, then type the exact bucket name.
+   - Click **Delete data & resource**: typing the wrong name must be rejected
+     inline; typing the exact resource name deletes the container and persistent
+     volume. Repeat for the database; verify `docker ps -a` and
+     `docker volume ls` no longer show the `fleet-db-*`/`fleet-s3-*` resources.
 
 ## Teardown
 

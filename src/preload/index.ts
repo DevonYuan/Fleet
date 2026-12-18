@@ -28,11 +28,29 @@ import type {
   OverlayNetworkRemoveResult,
   PairedDevice,
   PairedDeviceRemovalResult,
+  PostgresSqlRequest,
+  PostgresSqlResult,
   ProjectActionRequest,
   ProjectDeployResult,
   ProjectLogsResult,
   ProjectOperationResult,
   ProjectStatusResult,
+  ResourceActionRequest,
+  ResourceCreateDatabaseRequest,
+  ResourceCreateResult,
+  ResourceCreateStorageRequest,
+  ResourceOperationResult,
+  ResourcesOverviewResult,
+  S3CreateBucketRequest,
+  S3DeleteBucketRequest,
+  S3DeleteObjectRequest,
+  S3GetObjectRequest,
+  S3GetObjectResult,
+  S3ListBucketsResult,
+  S3ListObjectsRequest,
+  S3ListObjectsResult,
+  S3OperationResult,
+  S3PutObjectRequest,
   SshConnectionOptions,
   SshDiscoveryResult,
   SshExecResult,
@@ -238,6 +256,30 @@ const fleet = {
     ipcRenderer.on('workloads:updated', listener)
     return () => ipcRenderer.removeListener('workloads:updated', listener)
   },
+  getResourcesOverview: (): Promise<ResourcesOverviewResult> =>
+    ipcRenderer.invoke('resources:overview'),
+  createDatabase: (request: ResourceCreateDatabaseRequest): Promise<ResourceCreateResult> =>
+    ipcRenderer.invoke('resources:create-database', request),
+  createStorage: (request: ResourceCreateStorageRequest): Promise<ResourceCreateResult> =>
+    ipcRenderer.invoke('resources:create-storage', request),
+  resourceAction: (request: ResourceActionRequest): Promise<ResourceOperationResult> =>
+    ipcRenderer.invoke('resources:action', request),
+  runDatabaseSql: (request: PostgresSqlRequest): Promise<PostgresSqlResult> =>
+    ipcRenderer.invoke('resources:sql', request),
+  listS3Buckets: (resourceId: string): Promise<S3ListBucketsResult> =>
+    ipcRenderer.invoke('resources:list-buckets', resourceId),
+  createS3Bucket: (request: S3CreateBucketRequest): Promise<S3OperationResult> =>
+    ipcRenderer.invoke('resources:create-bucket', request),
+  deleteS3Bucket: (request: S3DeleteBucketRequest): Promise<S3OperationResult> =>
+    ipcRenderer.invoke('resources:delete-bucket', request),
+  listS3Objects: (request: S3ListObjectsRequest): Promise<S3ListObjectsResult> =>
+    ipcRenderer.invoke('resources:list-objects', request),
+  putS3Object: (request: S3PutObjectRequest): Promise<S3OperationResult> =>
+    ipcRenderer.invoke('resources:put-object', request),
+  getS3Object: (request: S3GetObjectRequest): Promise<S3GetObjectResult> =>
+    ipcRenderer.invoke('resources:get-object', request),
+  deleteS3Object: (request: S3DeleteObjectRequest): Promise<S3OperationResult> =>
+    ipcRenderer.invoke('resources:delete-object', request),
   onSshPairProgress: (callback: (progress: SshPairProgress) => void): (() => void) => {
     const listener = (_event: IpcRendererEvent, progress: SshPairProgress): void => {
       callback(progress)
